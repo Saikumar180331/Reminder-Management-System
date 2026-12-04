@@ -1,5 +1,6 @@
 
 from database import get_db_connection
+from models.activity_log_model import record_activity
 
 
 # Get database connection
@@ -108,7 +109,7 @@ def check_duplicate_phone(phone, exclude_id=None):
 
 
 # Add employee
-def add_employee(name, email, phone):
+def add_employee(name, email, phone, admin_id=None):
     connection = get_connection()
     cursor = connection.cursor()
 
@@ -118,9 +119,20 @@ def add_employee(name, email, phone):
             VALUES (%s, %s, %s)
         """, (name, email, phone))
 
+        employee_id = cursor.lastrowid
+        record_activity(
+            cursor,
+            admin_id,
+            "Employees",
+            "Employee Added",
+            "Added an employee.",
+            entity_type="employee",
+            entity_id=employee_id,
+            employee_id=employee_id,
+        )
         connection.commit()
 
-        return cursor.lastrowid
+        return employee_id
 
     except Exception:
         connection.rollback()
@@ -132,11 +144,19 @@ def add_employee(name, email, phone):
 
 
 # Update employee
-def update_employee(employee_id, name, email, phone):
+def update_employee(employee_id, name, email, phone, admin_id=None):
     connection = get_connection()
     cursor = connection.cursor()
 
     try:
+        cursor.execute(
+            "SELECT name, email, phone FROM employees WHERE id = %s",
+            (employee_id,),
+        )
+        previous = cursor.fetchone()
+        if previous is None:
+            return False
+
         cursor.execute("""
             UPDATE employees
             SET name = %s,
@@ -144,6 +164,28 @@ def update_employee(employee_id, name, email, phone):
                 phone = %s
             WHERE id = %s
         """, (name, email, phone, employee_id))
+
+        changed_fields = [
+            field
+            for field, previous_value, new_value in zip(
+                ("name", "email", "phone"),
+                previous,
+                (name, email, phone),
+            )
+            if previous_value != new_value
+        ]
+        if changed_fields:
+            record_activity(
+                cursor,
+                admin_id,
+                "Employees",
+                "Employee Updated",
+                "Updated an employee.",
+                entity_type="employee",
+                entity_id=employee_id,
+                employee_id=employee_id,
+                details={"changed_fields": changed_fields},
+            )
 
         connection.commit()
 
@@ -159,11 +201,28 @@ def update_employee(employee_id, name, email, phone):
 
 
 # Delete employee
-def delete_employee(employee_id):
+def delete_employee(employee_id, admin_id=None):
     connection = get_connection()
     cursor = connection.cursor()
 
     try:
+        cursor.execute(
+            "SELECT id FROM employees WHERE id = %s",
+            (employee_id,),
+        )
+        if cursor.fetchone() is None:
+            return False
+
+        record_activity(
+            cursor,
+            admin_id,
+            "Employees",
+            "Employee Deleted",
+            "Deleted an employee.",
+            entity_type="employee",
+            entity_id=employee_id,
+            employee_id=employee_id,
+        )
         cursor.execute("""
             DELETE FROM employees
             WHERE id = %s

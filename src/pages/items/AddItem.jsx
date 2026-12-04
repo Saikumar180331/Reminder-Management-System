@@ -2,10 +2,14 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Save, Package } from "lucide-react";
+import { apiFetch } from "../../services/apiClient";
+import { getCalendarSettings } from "../../services/calendarService";
+import { normalizeDateTimeInput } from "../../utils/dateUtils";
 import "../../styles/items.css";
 
-const EMPLOYEE_API = "http://127.0.0.1:5000/api/employees";
-const STORAGE_KEY = "items";
+const EMPLOYEE_API = "/api/employees";
+const COMPANY_API = "/api/companies/active";
+const ITEM_API = "/api/items";
 
 const categories = [
   "Certifications",
@@ -23,10 +27,15 @@ function AddItem() {
   const [employees, setEmployees] = useState([]);
   const [loadingEmployees, setLoadingEmployees] = useState(true);
   const [employeeError, setEmployeeError] = useState("");
+  const [companies, setCompanies] = useState([]);
+  const [loadingCompanies, setLoadingCompanies] = useState(true);
+  const [companyError, setCompanyError] = useState("");
+  const [appTimezone, setAppTimezone] = useState("");
 
   const [formData, setFormData] = useState({
     item_name: "",
     category: "",
+    company_id: "",
     employee_id: "",
     issue_date: "",
     expiry_date: ""
@@ -34,11 +43,28 @@ function AddItem() {
 
   const [error, setError] = useState("");
   const [success, setSuccess] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getCalendarSettings()
+      .then(settings => {
+        if (active) setAppTimezone(settings.timezone);
+      })
+      .catch(settingsError => {
+        if (active) {
+          setError(settingsError.message || "Unable to load application timezone.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const fetchEmployees = async () => {
       try {
-        const response = await fetch(EMPLOYEE_API, {
+        const response = await apiFetch(EMPLOYEE_API, {
           method: "GET",
           credentials: "include"
         });
@@ -64,6 +90,42 @@ function AddItem() {
     fetchEmployees();
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    apiFetch(COMPANY_API)
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.message || "Unable to load companies.");
+        }
+        if (!Array.isArray(data)) {
+          throw new Error("The company server returned an invalid list.");
+        }
+        if (active) {
+          setCompanies(data);
+          setCompanyError("");
+        }
+      })
+      .catch(loadError => {
+        if (active) {
+          setCompanyError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Unable to load companies."
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoadingCompanies(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleChange = (e) => {
     const { name, value } = e.target;
 
@@ -75,59 +137,76 @@ function AddItem() {
     setError("");
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
 
     const {
       item_name,
       category,
+      company_id,
       employee_id,
       issue_date,
       expiry_date
     } = formData;
 
-    if (!item_name.trim() || !category || !employee_id ||
-        !issue_date || !expiry_date) {
+    const issueDateTime = normalizeDateTimeInput(issue_date);
+    const expiryDateTime = normalizeDateTimeInput(expiry_date);
+
+    if (!item_name.trim() || !category || !company_id ||
+        !issueDateTime || !expiryDateTime) {
       setError("Please fill in all required fields.");
       return;
     }
 
-    if (expiry_date < issue_date) {
+    if (!appTimezone) {
+      setError("The configured application timezone is unavailable.");
+      return;
+    }
+
+    if (expiryDateTime < issueDateTime) {
       setError("Expiry date cannot be earlier than issue date.");
       return;
     }
 
-    const selectedEmployee = employees.find(
+    if (employee_id && !employees.some(
       emp => String(emp.id) === String(employee_id)
-    );
-
-    if (!selectedEmployee) {
+    )) {
       setError("Please select a valid employee.");
       return;
     }
 
-    const items = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    try {
+      setSaving(true);
+      const response = await apiFetch(ITEM_API, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          item_name: item_name.trim(),
+          category,
+          company_id: Number(company_id),
+          employee_id: employee_id ? Number(employee_id) : null,
+          issue_date: issueDateTime,
+          expiry_date: expiryDateTime
+        })
+      });
+      const result = await response.json();
 
-    const newItem = {
-      id: `LOCAL-${Date.now()}`,
-      item_id: `ITEM-${Date.now()}`,
-      item_name: item_name.trim(),
-      category,
-      employee_id,
-      employee_name: selectedEmployee.name,
-      employee_email: selectedEmployee.email,
-      employee_phone: selectedEmployee.phone,
-      issue_date,
-      expiry_date,
-      created_at: new Date().toISOString()
-    };
+      if (!response.ok) {
+        throw new Error(result.message || "Unable to add item.");
+      }
 
-    items.push(newItem);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+    } catch (requestError) {
+      console.error("Unable to add item:", requestError);
+      setError(requestError.message || "Unable to add item.");
+      return;
+    } finally {
+      setSaving(false);
+    }
 
     setSuccess(true);
-
     setTimeout(() => {
       navigate("/items");
     }, 1000);
@@ -139,7 +218,7 @@ function AddItem() {
       <div className="item-form-header">
         <div>
           <h1>Add New Item</h1>
-          <p>Register an item and assign it to an employee.</p>
+          <p>Register an item and assign it to a company.</p>
         </div>
 
         <button
@@ -200,6 +279,34 @@ function AddItem() {
             </div>
 
             <div className="item-input-group">
+              <label>Company <span>*</span></label>
+              <select
+                name="company_id"
+                value={formData.company_id}
+                onChange={handleChange}
+                disabled={loadingCompanies || companies.length === 0}
+                required
+              >
+                <option value="">
+                  {loadingCompanies ? "Loading companies..." : "Select Company"}
+                </option>
+                {companies.map(company => (
+                  <option key={company.id} value={company.id}>
+                    {company.company_name}
+                  </option>
+                ))}
+              </select>
+              {companyError && (
+                <small className="item-field-error">{companyError}</small>
+              )}
+              {!loadingCompanies && !companyError && companies.length === 0 && (
+                <small className="item-field-error">
+                  No active companies found.
+                </small>
+              )}
+            </div>
+
+            <div className="item-input-group">
               <label>Category <span>*</span></label>
               <select
                 name="category"
@@ -217,18 +324,17 @@ function AddItem() {
             </div>
 
             <div className="item-input-group">
-              <label>Assigned Employee <span>*</span></label>
+              <label>Assigned Employee (Optional)</label>
               <select
                 name="employee_id"
                 value={formData.employee_id}
                 onChange={handleChange}
-                disabled={loadingEmployees || employees.length === 0}
-                required
+                disabled={loadingEmployees}
               >
                 <option value="">
                   {loadingEmployees
                     ? "Loading employees..."
-                    : "Select Employee"}
+                    : "No employee assigned"}
                 </option>
 
                 {employees.map(employee => (
@@ -244,18 +350,13 @@ function AddItem() {
                 </small>
               )}
 
-              {!loadingEmployees && !employeeError &&
-                employees.length === 0 && (
-                  <small className="item-field-error">
-                    No employees found. Add employees first.
-                  </small>
-                )}
             </div>
 
             <div className="item-input-group">
-              <label>Issue Date <span>*</span></label>
+              <label>Issue Date &amp; Time <span>*</span></label>
               <input
-                type="date"
+                type="datetime-local"
+                step="1"
                 name="issue_date"
                 value={formData.issue_date}
                 onChange={handleChange}
@@ -264,9 +365,10 @@ function AddItem() {
             </div>
 
             <div className="item-input-group">
-              <label>Expiry Date <span>*</span></label>
+              <label>Expiry Date &amp; Time <span>*</span></label>
               <input
-                type="date"
+                type="datetime-local"
+                step="1"
                 name="expiry_date"
                 value={formData.expiry_date}
                 onChange={handleChange}
@@ -274,6 +376,9 @@ function AddItem() {
                 required
               />
             </div>
+            <p className="item-form-timezone">
+              Times use the configured application timezone: {appTimezone || "Loading..."}
+            </p>
 
           </div>
 
@@ -289,10 +394,10 @@ function AddItem() {
             <button
               type="submit"
               className="item-submit-btn"
-              disabled={loadingEmployees || employees.length === 0}
+              disabled={saving || loadingCompanies || companies.length === 0 || !appTimezone}
             >
               <Save size={17} />
-              Save Item
+              {saving ? "Saving..." : "Save Item"}
             </button>
           </div>
 

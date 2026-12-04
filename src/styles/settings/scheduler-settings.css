@@ -1,0 +1,34 @@
+.scheduler-fields {
+  padding-top: 3px;
+}
+
+.scheduler-execution-times {
+  background: var(--settings-subtle);
+  border: 1px solid var(--settings-border);
+  border-radius: 8px;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 13px;
+}
+
+.scheduler-execution-times div {
+  display: grid;
+  gap: 5px;
+}
+
+.scheduler-execution-times span {
+  color: var(--settings-muted);
+  font-size: 12px;
+}
+
+.scheduler-execution-times strong {
+  color: var(--settings-text);
+  font-size: 13px;
+}
+
+@media (max-width: 540px) {
+  .scheduler-execution-times {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Eye, EyeOff, Mail, Lock } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { getOrganizationName } from "../utils/settingsUtils";
 import "../styles/auth.css";
 
 function Login() {
@@ -10,6 +11,7 @@ function Login() {
   const { login } = useAuth();
 
   const [email, setEmail] = useState("");
+  const [organizationName] = useState(getOrganizationName);
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
@@ -49,7 +51,7 @@ function Login() {
         }, 500);
       }
     } catch (error) {
-      setMessage("Unable to connect to the server.");
+      setMessage(error.message || "The login request could not be completed.");
     } finally {
       setIsSubmitting(false);
     }
@@ -59,7 +61,7 @@ function Login() {
     <div className="auth-container">
       <div className="auth-card">
         <h2>Admin Login</h2>
-        <p>Login to access the Reminder Management System</p>
+        <p>Login to access {organizationName}</p>
 
         <form onSubmit={handleLogin} noValidate>
           <div className="auth-input">

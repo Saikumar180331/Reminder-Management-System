@@ -1,6 +1,7 @@
 
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { apiFetch } from "../../services/apiClient";
 
 import {
   ArrowLeft,
@@ -11,7 +12,7 @@ import {
 
 import "../../styles/employees.css";
 
-const API_URL = "http://127.0.0.1:5000/api/employees";
+const API_URL = "/api/employees";
 
 function AddEmployee() {
   const navigate = useNavigate();
@@ -90,7 +91,7 @@ function AddEmployee() {
     try {
       setSaving(true);
 
-      const response = await fetch(API_URL, {
+      const response = await apiFetch(API_URL, {
         method: "POST",
 
         headers: {
@@ -140,7 +141,7 @@ function AddEmployee() {
       console.error("ADD EMPLOYEE ERROR:", error);
 
       setFormError(
-        "Unable to connect to the Flask server. Check whether the backend is running."
+        error.message || "Unable to add employee."
       );
 
     } finally {

@@ -1,0 +1,2175 @@
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from database import get_db_connection
+from models.activity_log_model import record_activity
+from models.date_time_utils import as_local_datetime
+from models.slack_service import (
+    format_slack_message_dates,
+    get_slack_configuration,
+    render_template,
+    send_slack_message,
+)
+
+
+SCHEDULER_POLL_INTERVAL_SECONDS = 30
+AUTOMATIC_DUE_GRACE_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS + 5
+MISSED_AUTOMATIC_REMINDER_REASON = (
+    "Skipped because its scheduled time was more than "
+    f"{AUTOMATIC_DUE_GRACE_SECONDS} seconds overdue."
+)
+SLACK_MAX_ATTEMPTS = 4
+SLACK_RETRY_DELAY = timedelta(minutes=5)
+SLACK_PENDING_STALE_AFTER = timedelta(minutes=2)
+SLACK_PENDING_OUTCOME_UNKNOWN = (
+    "Delivery outcome is unknown because the scheduler stopped before recording "
+    "Slack's response. The reminder was not retried to avoid a duplicate message."
+)
+
+class SchedulerDatabaseUnavailableError(Exception):
+    pass
+
+
+class SchedulerRecordNotFoundError(Exception):
+    pass
+
+
+class SlackDeliveryDisabledError(Exception):
+    pass
+
+
+def _get_connection():
+    connection = get_db_connection()
+    if connection is None:
+        raise SchedulerDatabaseUnavailableError
+    return connection
+
+
+def _add_months(value, months):
+    value = as_local_datetime(value)
+    month_index = value.month - 1 + months
+    year = value.year + month_index // 12
+    month = month_index % 12 + 1
+    next_month = month % 12 + 1
+    next_year = year + (month == 12)
+    last_day = (datetime(next_year, next_month, 1) - timedelta(days=1)).day
+    return value.replace(year=year, month=month, day=min(value.day, last_day))
+
+
+def _scheduled_datetime(expiry_date, interval_unit, interval_value):
+    expiry_date = as_local_datetime(expiry_date)
+    if interval_unit == "months":
+        return _add_months(expiry_date, -int(interval_value))
+    return expiry_date - timedelta(days=int(interval_value))
+
+
+def _as_time(value):
+    if isinstance(value, time):
+        return value
+    if isinstance(value, timedelta):
+        seconds = int(value.total_seconds()) % (24 * 60 * 60)
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return time(hours, minutes, seconds)
+    return time.fromisoformat(str(value))
+
+
+def _slack_destination(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _iso(value, timezone_name):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=ZoneInfo(timezone_name))
+        return value.isoformat()
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def get_scheduler_status():
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT
+                ss.enabled,
+                ss.execution_time,
+                ss.stop_all_messages,
+                ss.last_execution_at,
+                ss.next_execution_at,
+                app.timezone
+            FROM scheduler_settings AS ss
+            CROSS JOIN application_settings AS app
+            WHERE ss.id = 1 AND app.id = 1
+            """
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise SchedulerRecordNotFoundError
+
+        zone = row["timezone"]
+        execution_time = _as_time(row["execution_time"])
+        row["enabled"] = bool(row["enabled"])
+        row["stop_all_messages"] = bool(row["stop_all_messages"])
+        row["execution_time"] = execution_time.strftime("%H:%M")
+        row["last_execution_at"] = _iso(row["last_execution_at"], zone)
+        row["next_execution_at"] = None
+        row["execution_mode"] = "continuous"
+        row["poll_interval_seconds"] = SCHEDULER_POLL_INTERVAL_SECONDS
+        return row
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _map_run(row, timezone_name=None):
+    timezone_name = timezone_name or row["timezone_snapshot"]
+    started_at = row["started_at"]
+    if isinstance(started_at, datetime):
+        started_at = started_at.replace(tzinfo=ZoneInfo(timezone_name)).isoformat()
+    return {
+        "id": str(row["id"]),
+        "executionType": row["run_type"].title(),
+        "executedAt": started_at,
+        "completedAt": _iso(row.get("completed_at"), timezone_name),
+        "totalItemsChecked": int(row["items_checked"] or 0),
+        "remindersFound": int(row["reminders_found"] or 0),
+        "notificationsProcessed": int(row["notifications_processed"] or 0),
+        "successfulNotifications": int(row["succeeded"] or 0),
+        "failedNotifications": int(row["failed"] or 0),
+        "skippedDuplicates": int(row["duplicate_skips"] or 0),
+        "executionStatus": row["status"].replace("_", " ").title(),
+        "notificationsPaused": row["status"] == "paused",
+        "timezone": timezone_name,
+        "errorMessage": (
+            "Scheduler processing failed. See server logs for details."
+            if row["status"] == "failed"
+            else None
+        ),
+    }
+
+
+def get_scheduler_history(filters):
+    page = filters["page"]
+    page_size = filters["page_size"]
+    conditions = []
+    values = []
+
+    if filters.get("start_date"):
+        conditions.append("DATE(started_at) >= %s")
+        values.append(filters["start_date"])
+    if filters.get("end_date"):
+        conditions.append("DATE(started_at) <= %s")
+        values.append(filters["end_date"])
+    if filters.get("status"):
+        conditions.append("status = %s")
+        values.append(filters["status"])
+    if filters.get("search"):
+        pattern = f"%{filters['search'].lower()}%"
+        conditions.append(
+            "(LOWER(CAST(id AS CHAR)) LIKE %s OR LOWER(run_type) LIKE %s "
+            "OR LOWER(status) LIKE %s)"
+        )
+        values.extend((pattern, pattern, pattern))
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            f"SELECT COUNT(*) AS total FROM scheduler_runs {where_clause}",
+            tuple(values),
+        )
+        total = cursor.fetchone()["total"]
+        cursor.execute(
+            f"""
+            SELECT
+                id, run_type, started_at, completed_at, timezone_snapshot,
+                status, items_checked, reminders_found,
+                notifications_processed, succeeded, failed, duplicate_skips
+            FROM scheduler_runs
+            {where_clause}
+            ORDER BY started_at DESC, id DESC
+            LIMIT %s OFFSET %s
+            """,
+            tuple(values + [page_size, (page - 1) * page_size]),
+        )
+        rows = cursor.fetchall()
+        records = [_map_run(row) for row in rows]
+        return {
+            "records": records,
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+            "totalPages": max(1, (total + page_size - 1) // page_size),
+        }
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def get_scheduler_run(run_id):
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT
+                id, run_type, started_at, completed_at, timezone_snapshot,
+                status, items_checked, reminders_found,
+                notifications_processed, succeeded, failed, duplicate_skips
+            FROM scheduler_runs
+            WHERE id = %s
+            """,
+            (run_id,),
+        )
+        row = cursor.fetchone()
+        return _map_run(row) if row else None
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _max_expiry_datetime(now, rules):
+    now = as_local_datetime(now)
+    horizon = now
+    for rule in rules:
+        if rule["interval_unit"] == "months":
+            horizon = max(
+                horizon,
+                _add_months(now, int(rule["interval_value"])),
+            )
+        else:
+            horizon = max(
+                horizon,
+                now + timedelta(days=int(rule["interval_value"])),
+            )
+    return horizon
+
+
+def get_upcoming_reminders(filters):
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT timezone, reminders_enabled
+            FROM application_settings
+            WHERE id = 1
+            """
+        )
+        app_settings = cursor.fetchone()
+        if app_settings is None:
+            raise SchedulerRecordNotFoundError
+
+        timezone_name = app_settings["timezone"]
+        now = datetime.now(ZoneInfo(timezone_name)).replace(tzinfo=None)
+        cursor.execute(
+            """
+            SELECT rule_code, name, interval_unit, interval_value, enabled
+            FROM reminder_rules
+            WHERE enabled = 1
+            ORDER BY interval_value DESC
+            """
+        )
+        rules = cursor.fetchall()
+        if not rules:
+            return {
+                "records": [],
+                "total": 0,
+                "page": filters["page"],
+                "pageSize": filters["page_size"],
+                "totalPages": 1,
+            }
+
+        cursor.execute(
+            """
+            SELECT
+                i.id AS item_record_id,
+                i.item_id,
+                i.item_name,
+                i.category,
+                i.company_id,
+                c.company_name,
+                i.employee_id,
+                i.expiry_date,
+                e.name AS employee_name,
+                e.email AS employee_email,
+                r.id AS recipient_id,
+                r.status AS recipient_status,
+                r.email_enabled AS recipient_email_enabled,
+                r.sms_enabled,
+                sr.id AS slack_recipient_id,
+                sr.status AS slack_recipient_status,
+                sr.slack_enabled AS slack_recipient_enabled,
+                sr.slack_channel,
+                ss.stop_all_messages,
+                app.email_enabled AS app_email_enabled,
+                app.reminders_enabled
+            FROM items AS i
+            LEFT JOIN employees AS e ON e.id = i.employee_id
+            LEFT JOIN recipients AS r ON r.employee_id = e.id
+            LEFT JOIN recipients AS sr
+                ON sr.id = (
+                    SELECT candidate.id
+                    FROM recipients AS candidate
+                    WHERE candidate.company_id = i.company_id
+                        AND candidate.item_record_id = i.id
+                    ORDER BY
+                        CASE
+                            WHEN candidate.status = 'active'
+                                AND candidate.slack_enabled = 1
+                                AND NULLIF(TRIM(candidate.slack_channel), '') IS NOT NULL
+                            THEN 0
+                            ELSE 1
+                        END,
+                        candidate.id
+                    LIMIT 1
+                )
+            LEFT JOIN companies AS c ON c.id = i.company_id
+            CROSS JOIN scheduler_settings AS ss
+            CROSS JOIN application_settings AS app
+            WHERE i.expiry_date >= %s
+                AND i.expiry_date <= %s
+                AND ss.id = 1
+                AND app.id = 1
+            ORDER BY i.expiry_date, i.id
+            """,
+            (now, _max_expiry_datetime(now, rules)),
+        )
+        items = cursor.fetchall()
+
+        cursor.execute(
+            """
+            SELECT channel, enabled
+            FROM notification_templates
+            """
+        )
+        templates = {row["channel"]: bool(row["enabled"]) for row in cursor.fetchall()}
+
+        reminders = []
+        for item in items:
+            if (
+                filters.get("item_record_id") is not None
+                and item["item_record_id"] != filters["item_record_id"]
+            ):
+                continue
+            for rule in rules:
+                if (
+                    filters.get("rule_code")
+                    and rule["rule_code"] != filters["rule_code"]
+                ):
+                    continue
+                scheduled = _scheduled_datetime(
+                    item["expiry_date"],
+                    rule["interval_unit"],
+                    rule["interval_value"],
+                )
+                if scheduled < now:
+                    continue
+                start_date = filters.get("start_date")
+                if start_date and scheduled < datetime.combine(start_date, time.min):
+                    continue
+                end_date = filters.get("end_date")
+                if end_date and scheduled >= datetime.combine(
+                    end_date + timedelta(days=1),
+                    time.min,
+                ):
+                    continue
+
+                search = filters.get("search", "").lower()
+                if search and not any(
+                    search in str(value or "").lower()
+                    for value in (
+                        item["item_id"],
+                        item["item_name"],
+                        item["employee_name"],
+                        rule["name"],
+                    )
+                ):
+                    continue
+
+                channels = []
+                if (
+                    item["slack_recipient_id"]
+                    and item["slack_recipient_status"] == "active"
+                    and item["slack_recipient_enabled"]
+                    and _slack_destination(item["slack_channel"])
+                    and templates.get("slack", False)
+                ):
+                    channels.append("slack")
+
+                if item["recipient_id"] and item["recipient_status"] == "active":
+                    preferences = {
+                        "email": (
+                            bool(item["recipient_email_enabled"])
+                            and bool(item["app_email_enabled"])
+                        ),
+                        "sms": bool(item["sms_enabled"]),
+                    }
+                    for channel in ("email", "sms"):
+                        if preferences[channel] and templates.get(channel, False):
+                            channels.append(channel)
+
+                if filters.get("channel") and filters["channel"] not in channels:
+                    continue
+
+                if not app_settings["reminders_enabled"]:
+                    status = "Reminders Disabled"
+                elif item["stop_all_messages"]:
+                    status = "Stop All Messages Enabled"
+                elif not channels:
+                    status = "No Active Recipient or Enabled Channel"
+                else:
+                    status = "Scheduled (Delivery Disabled)"
+
+                reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemRecordId": item["item_record_id"],
+                    "itemCode": item["item_id"],
+                    "companyId": item["company_id"],
+                    "companyName": item["company_name"],
+                    "employeeId": item["employee_id"],
+                    "employeeName": item["employee_name"],
+                    "employeeEmail": item["employee_email"],
+                    "itemName": item["item_name"],
+                    "category": item["category"],
+                    "expiryDate": item["expiry_date"].isoformat(),
+                    "timezone": timezone_name,
+                    "ruleId": rule["rule_code"],
+                    "ruleName": rule["name"],
+                    "scheduledReminderDate": scheduled.isoformat(),
+                    "channels": channels,
+                    "status": status,
+                    "deliveryEnabled": False,
+                })
+
+        reminders.sort(
+            key=lambda row: (
+                row["scheduledReminderDate"],
+                row["itemName"].lower(),
+                row["ruleName"].lower(),
+            )
+        )
+        total = len(reminders)
+        page = filters["page"]
+        page_size = filters["page_size"]
+        start = (page - 1) * page_size
+        return {
+            "records": reminders[start:start + page_size],
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+            "totalPages": max(1, (total + page_size - 1) // page_size),
+        }
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _get_due_reminders(cursor, now):
+    now = as_local_datetime(now)
+    cursor.execute(
+        """
+        SELECT id, rule_code, name, interval_unit, interval_value
+        FROM reminder_rules
+        WHERE enabled = 1
+        ORDER BY interval_value DESC
+        """
+    )
+    rules = cursor.fetchall()
+    expiry_horizon = _max_expiry_datetime(now, rules)
+    cursor.execute(
+        """
+        SELECT
+            i.id AS item_record_id,
+            i.item_id,
+            i.item_name,
+            i.company_id,
+            c.company_name,
+            i.employee_id,
+            i.expiry_date,
+            e.name AS employee_name,
+            r.id AS recipient_id,
+            r.status AS recipient_status,
+            r.email_enabled AS recipient_email_enabled,
+            r.sms_enabled,
+            sr.id AS slack_recipient_id,
+            sr.status AS slack_recipient_status,
+            sr.slack_enabled AS slack_recipient_enabled,
+            sr.slack_user_id,
+            sr.slack_channel,
+            COALESCE(sr.employee_id, i.employee_id) AS slack_employee_id,
+            COALESCE(slack_employee.name, e.name) AS slack_employee_name,
+            i.renewal_cycle_id
+        FROM items AS i
+        LEFT JOIN employees AS e ON e.id = i.employee_id
+        LEFT JOIN recipients AS r ON r.employee_id = e.id
+        LEFT JOIN recipients AS sr
+            ON sr.id = (
+                SELECT candidate.id
+                FROM recipients AS candidate
+                WHERE candidate.company_id = i.company_id
+                    AND candidate.item_record_id = i.id
+                ORDER BY
+                    CASE
+                        WHEN candidate.status = 'active'
+                            AND candidate.slack_enabled = 1
+                            AND NULLIF(TRIM(candidate.slack_channel), '') IS NOT NULL
+                        THEN 0
+                        ELSE 1
+                    END,
+                    candidate.id
+                LIMIT 1
+            )
+        LEFT JOIN employees AS slack_employee ON slack_employee.id = sr.employee_id
+        LEFT JOIN companies AS c ON c.id = i.company_id
+        WHERE i.expiry_date <= %s
+        ORDER BY i.expiry_date, i.id
+        """,
+        (expiry_horizon,),
+    )
+    items = cursor.fetchall()
+    cursor.execute("SELECT channel, enabled, body FROM notification_templates")
+    templates = {
+        row["channel"]: {
+            "enabled": bool(row["enabled"]),
+            "body": row["body"],
+        }
+        for row in cursor.fetchall()
+    }
+
+    due = [
+        (item, rule)
+        for item in items
+        for rule in rules
+        if _scheduled_datetime(
+            item["expiry_date"],
+            rule["interval_unit"],
+            rule["interval_value"],
+        ) <= now
+    ]
+    return items, rules, templates, due
+
+
+def _get_existing_slack_reminder_statuses(cursor, due):
+    if not due:
+        return {}
+
+    item_ids = sorted({item["item_record_id"] for item, _ in due})
+    rule_ids = sorted({rule["id"] for _, rule in due})
+    item_placeholders = ", ".join(["%s"] * len(item_ids))
+    rule_placeholders = ", ".join(["%s"] * len(rule_ids))
+    cursor.execute(
+        f"""
+            SELECT
+                rl.id,
+                rl.item_record_id,
+                rl.reminder_rule_id,
+                rl.renewal_cycle_id,
+                rl.status,
+                rl.retry_count,
+                (
+                    SELECT COUNT(*)
+                    FROM reminder_log_attempts AS attempts
+                    WHERE attempts.reminder_log_id = rl.id
+                ) AS attempt_count
+            FROM reminder_log AS rl
+            WHERE rl.channel = 'slack'
+                AND rl.item_record_id IN ({item_placeholders})
+                AND rl.reminder_rule_id IN ({rule_placeholders})
+        """,
+        (*item_ids, *rule_ids),
+    )
+    return {
+        (
+            row["item_record_id"],
+            row["reminder_rule_id"],
+            row["renewal_cycle_id"],
+        ): row
+        for row in cursor.fetchall()
+    }
+
+
+def _partition_automatic_due_reminders(due, now, existing_reminders):
+    now = as_local_datetime(now)
+    cutoff = now - timedelta(seconds=AUTOMATIC_DUE_GRACE_SECONDS)
+    current_due = []
+    missed_due = []
+    for item, rule in due:
+        cycle_key = (
+            item["item_record_id"],
+            rule["id"],
+            item.get("renewal_cycle_id"),
+        )
+        existing = existing_reminders.get(cycle_key)
+        if existing:
+            status = existing.get("status") if isinstance(existing, dict) else existing
+            attempt_count = int(existing.get("attempt_count") or 0) if isinstance(existing, dict) else 0
+            if status not in {"scheduled", "skipped"} or attempt_count:
+                continue
+
+        scheduled_at = _scheduled_datetime(
+            item["expiry_date"],
+            rule["interval_unit"],
+            rule["interval_value"],
+        )
+        if scheduled_at > now:
+            continue
+
+        if scheduled_at < cutoff:
+            missed_due.append((item, rule))
+            continue
+        current_due.append((item, rule))
+    return current_due, missed_due
+
+
+def _record_slack_processing_status(
+    cursor,
+    *,
+    run_id,
+    item,
+    rule,
+    scheduled_at,
+    timezone_name,
+    cycle_id,
+    status,
+    reason,
+):
+    if status not in {"scheduled", "skipped"}:
+        raise ValueError("Only scheduled or skipped reminder records can be persisted.")
+
+    cursor.execute(
+        """
+        SELECT
+            rl.id,
+            rl.status,
+            (
+                SELECT COUNT(*)
+                FROM reminder_log_attempts AS attempts
+                WHERE attempts.reminder_log_id = rl.id
+            ) AS attempt_count
+        FROM reminder_log AS rl
+        WHERE rl.channel = 'slack'
+            AND rl.item_record_id = %s
+            AND rl.reminder_rule_id = %s
+            AND rl.renewal_cycle_id <=> %s
+        FOR UPDATE
+        """,
+        (item["item_record_id"], rule["id"], cycle_id),
+    )
+    existing = cursor.fetchone()
+    if existing is not None:
+        if (
+            existing["status"] in {"scheduled", "skipped"}
+            and not existing["attempt_count"]
+        ):
+            cursor.execute(
+                """
+                UPDATE reminder_log
+                SET scheduler_run_id = COALESCE(%s, scheduler_run_id),
+                    status = %s,
+                    error_message = %s
+                WHERE id = %s
+                    AND status = %s
+                """,
+                (run_id, status, reason, existing["id"], existing["status"]),
+            )
+            return cursor.rowcount == 1
+        return False
+
+    cursor.execute(
+        """
+        INSERT INTO reminder_log (
+            scheduler_run_id,
+            item_record_id,
+            employee_id,
+            recipient_id,
+            reminder_rule_id,
+            channel,
+            renewal_cycle_id,
+            scheduled_date,
+            scheduled_time,
+            timezone_snapshot,
+            status,
+            retry_count,
+            error_message,
+            recipient_snapshot
+        )
+        VALUES (%s, %s, %s, %s, %s, 'slack', %s, %s, %s, %s, %s, 0, %s, %s)
+        """,
+        (
+            run_id,
+            item["item_record_id"],
+            item.get("slack_employee_id", item.get("employee_id")),
+            item.get("slack_recipient_id"),
+            rule["id"],
+            cycle_id,
+            scheduled_at.date(),
+            scheduled_at.time(),
+            timezone_name,
+            status,
+            reason,
+            item.get("slack_channel"),
+        ),
+    )
+    return True
+
+
+def _slack_ineligibility_reason(item, slack_template):
+    if (
+        not item["slack_recipient_id"]
+        or item["slack_recipient_status"] != "active"
+    ):
+        return "No active recipient is assigned to this company and item."
+    if not item["slack_recipient_enabled"]:
+        return "Slack is disabled for the matched recipient."
+    if not _slack_destination(item["slack_channel"]):
+        return "The matched recipient has no configured Slack channel."
+    if not slack_template.get("enabled", False):
+        return "The Slack notification template is disabled."
+    return None
+
+
+def _format_reminder_explanations(reminders):
+    return "\n".join(
+        f"{reminder['itemName']} ({reminder['ruleName']}): {reminder['reason']}"
+        for reminder in reminders
+    )
+
+
+def run_safe_scheduler(admin_id, now=None):
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT enabled, stop_all_messages
+            FROM scheduler_settings
+            WHERE id = 1
+            FOR UPDATE
+            """
+        )
+        settings = cursor.fetchone()
+        if settings is None:
+            raise SchedulerRecordNotFoundError
+        cursor.execute(
+            """
+            SELECT timezone, reminders_enabled, email_enabled
+            FROM application_settings
+            WHERE id = 1
+            """
+        )
+        app_settings = cursor.fetchone()
+        if app_settings is None:
+            raise SchedulerRecordNotFoundError
+
+        timezone_name = app_settings["timezone"]
+        zone = ZoneInfo(timezone_name)
+        current = now or datetime.now(zone)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=zone)
+        local_now = current.astimezone(zone)
+        local_now_naive = local_now.replace(tzinfo=None)
+        items, _, templates, due = _get_due_reminders(
+            cursor,
+            local_now_naive,
+        )
+
+        run_status = "completed"
+        paused_reason = None
+        if settings["stop_all_messages"]:
+            run_status = "paused"
+            paused_reason = "Stop All Messages is enabled."
+        elif not app_settings["reminders_enabled"]:
+            run_status = "paused"
+            paused_reason = "Reminders are disabled in application settings."
+
+        cursor.execute(
+            """
+            INSERT INTO scheduler_runs (
+                run_type, started_at, timezone_snapshot, status,
+                triggered_by_admin_id
+            )
+            VALUES ('manual', %s, %s, 'running', %s)
+            """,
+            (local_now_naive, timezone_name, admin_id),
+        )
+        run_id = cursor.lastrowid
+
+        duplicate_skips = 0
+        processing_records = 0
+        no_recipient = 0
+        no_channel = 0
+        skipped_reminders = []
+        if run_status != "paused":
+            for item, rule in due:
+                scheduled_at = _scheduled_datetime(
+                    item["expiry_date"],
+                    rule["interval_unit"],
+                    rule["interval_value"],
+                )
+                recipient_active = (
+                    item["recipient_id"]
+                    and item["recipient_status"] == "active"
+                )
+                slack_recipient_active = (
+                    item["slack_recipient_id"]
+                    and item["slack_recipient_status"] == "active"
+                )
+                if not recipient_active and not slack_recipient_active:
+                    no_recipient += 1
+
+                channels = []
+                if recipient_active:
+                    recipient_channels = {
+                        "email": (
+                            bool(item["recipient_email_enabled"])
+                            and bool(app_settings["email_enabled"])
+                        ),
+                        "sms": bool(item["sms_enabled"]),
+                    }
+                    channels.extend(
+                        channel
+                        for channel in ("email", "sms")
+                        if recipient_channels[channel]
+                        and templates.get(channel, {}).get("enabled", False)
+                    )
+
+                ineligibility_reason = _slack_ineligibility_reason(
+                    item,
+                    templates.get("slack", {}),
+                )
+                if ineligibility_reason is None:
+                    channels.append("slack")
+                    if _record_slack_processing_status(
+                        cursor,
+                        run_id=run_id,
+                        item=item,
+                        rule=rule,
+                        scheduled_at=scheduled_at,
+                        timezone_name=timezone_name,
+                        cycle_id=item.get("renewal_cycle_id"),
+                        status="scheduled",
+                        reason=(
+                            "No messages were sent during safe scheduler "
+                            "processing."
+                        ),
+                    ):
+                        processing_records += 1
+                    else:
+                        duplicate_skips += 1
+                        skipped_reminders.append(
+                            _skipped_slack_reminder(
+                                item,
+                                rule,
+                                "A delivery record or reservation already exists "
+                                "for this reminder cycle.",
+                            )
+                        )
+                else:
+                    if _record_slack_processing_status(
+                        cursor,
+                        run_id=run_id,
+                        item=item,
+                        rule=rule,
+                        scheduled_at=scheduled_at,
+                        timezone_name=timezone_name,
+                        cycle_id=item.get("renewal_cycle_id"),
+                        status="skipped",
+                        reason=ineligibility_reason,
+                    ):
+                        processing_records += 1
+                    else:
+                        duplicate_skips += 1
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(
+                            item,
+                            rule,
+                            ineligibility_reason,
+                        )
+                    )
+
+                if not channels:
+                    no_channel += 1
+                    continue
+
+                processing_records += sum(
+                    channel != "slack" for channel in channels
+                )
+        else:
+            for item, rule in due:
+                scheduled_at = _scheduled_datetime(
+                    item["expiry_date"],
+                    rule["interval_unit"],
+                    rule["interval_value"],
+                )
+                if _record_slack_processing_status(
+                    cursor,
+                    run_id=run_id,
+                    item=item,
+                    rule=rule,
+                    scheduled_at=scheduled_at,
+                    timezone_name=timezone_name,
+                    cycle_id=item.get("renewal_cycle_id"),
+                    status="skipped",
+                    reason=paused_reason,
+                ):
+                    processing_records += 1
+                else:
+                    duplicate_skips += 1
+                skipped_reminders.append(
+                    _skipped_slack_reminder(item, rule, paused_reason)
+                )
+
+        cursor.execute(
+            """
+            UPDATE scheduler_settings
+            SET last_execution_at = %s
+            WHERE id = 1
+            """,
+            (local_now_naive,),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("The Slack reminder reservation was not updated.")
+        cursor.execute(
+            """
+            UPDATE scheduler_runs
+            SET
+                completed_at = %s,
+                status = %s,
+                items_checked = %s,
+                reminders_found = %s,
+                notifications_processed = %s,
+                succeeded = %s,
+                failed = %s,
+                duplicate_skips = %s,
+                error_message = %s
+            WHERE id = %s
+            """,
+            (
+                local_now_naive,
+                run_status,
+                len(items),
+                len(due),
+                processing_records,
+                0,
+                0,
+                duplicate_skips,
+                paused_reason,
+                run_id,
+            ),
+        )
+        record_activity(
+            cursor,
+            admin_id,
+            "Scheduler",
+            "Safe Scheduler Run",
+            (
+                f"Completed a safe reminder processing run: {len(items)} items "
+                f"checked, {len(due)} reminders found, "
+                f"{processing_records} processing records "
+                "created; no messages were sent."
+            ),
+            entity_type="scheduler_run",
+            entity_id=run_id,
+            scheduler_run_id=run_id,
+            details={
+                "items_checked": len(items),
+                "reminders_found": len(due),
+                "processing_records": processing_records,
+                "duplicate_skips": duplicate_skips,
+                "no_active_recipient": no_recipient,
+                "no_enabled_channel": no_channel,
+                "delivery_disabled": True,
+            },
+        )
+        connection.commit()
+
+        message = (
+            "Safe processing completed. No Email, SMS, or Slack messages were sent."
+            if run_status == "completed"
+            else f"Safe processing paused. {paused_reason} No Slack messages were sent."
+        )
+        if skipped_reminders:
+            message += "\n" + _format_reminder_explanations(skipped_reminders)
+
+        return {
+            "id": str(run_id),
+            "executionType": "Manual",
+            "executedAt": local_now.isoformat(),
+            "totalItemsChecked": len(items),
+            "remindersFound": len(due),
+            "notificationsProcessed": processing_records,
+            "successfulNotifications": 0,
+            "failedNotifications": 0,
+            "skippedDuplicates": duplicate_skips,
+            "skippedReminders": skipped_reminders,
+            "executionStatus": run_status.replace("_", " ").title(),
+            "notificationsPaused": run_status == "paused",
+            "deliveryEnabled": False,
+            "message": message,
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _skipped_slack_reminder(item, rule, reason):
+    result = {
+        "itemId": item["item_record_id"],
+        "itemName": item["item_name"],
+        "employeeName": item["employee_name"],
+        "ruleName": rule["name"],
+        "reason": reason,
+    }
+    if reason.startswith("Already sent -"):
+        result["status"] = "Skipped - Already Sent"
+    return result
+
+
+def _attempt_time_utc(value, timezone_name):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=ZoneInfo(timezone_name))
+    return value.astimezone(timezone.utc)
+
+
+def _get_slack_retry_candidates(cursor):
+    cursor.execute(
+        """
+        SELECT
+            rl.id AS reminder_log_id,
+            rl.item_record_id,
+            rl.employee_id,
+            rl.recipient_id,
+            rl.reminder_rule_id,
+            rl.renewal_cycle_id,
+            rl.scheduled_date,
+            rl.scheduled_time,
+            rl.timezone_snapshot,
+            rl.retry_count,
+            rl.error_message,
+            rl.recipient_snapshot,
+            rl.message_snapshot,
+            latest.attempted_at,
+            i.renewal_cycle_id AS current_cycle_id,
+            i.item_id,
+            i.item_name,
+            i.company_id,
+            c.company_name,
+            e.name AS employee_name,
+            rr.name AS rule_name,
+            rr.enabled AS rule_enabled,
+            r.status AS recipient_status,
+            r.slack_enabled,
+            r.slack_channel
+        FROM reminder_log AS rl
+        JOIN items AS i ON i.id = rl.item_record_id
+        LEFT JOIN employees AS e ON e.id = rl.employee_id
+        LEFT JOIN recipients AS r
+            ON r.id = rl.recipient_id
+            AND r.company_id = i.company_id
+            AND r.item_record_id = i.id
+        LEFT JOIN companies AS c ON c.id = i.company_id
+        JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = rl.id
+            AND latest.attempt_number = (
+                SELECT MAX(previous_attempt.attempt_number)
+                FROM reminder_log_attempts AS previous_attempt
+                WHERE previous_attempt.reminder_log_id = rl.id
+            )
+        WHERE rl.channel = 'slack'
+            AND rl.status = 'retrying'
+            AND rl.retry_count < %s
+            AND latest.status = 'failed'
+            AND NOT EXISTS (
+                SELECT 1
+                FROM reminder_log_attempts AS successful_attempt
+                WHERE successful_attempt.reminder_log_id = rl.id
+                    AND successful_attempt.status IN ('sent', 'delivered')
+            )
+        ORDER BY latest.attempted_at, rl.id
+        FOR UPDATE
+        """,
+        (SLACK_MAX_ATTEMPTS,),
+    )
+    candidates = cursor.fetchall()
+    for candidate in candidates:
+        candidate["next_retry_at"] = (
+            candidate["attempted_at"] + SLACK_RETRY_DELAY
+        )
+    return candidates
+
+
+def _is_retry_due(candidate, now_utc):
+    retry_at = candidate.get("next_retry_at")
+    if retry_at is None:
+        return False
+    return _attempt_time_utc(
+        retry_at,
+        candidate["timezone_snapshot"],
+    ) <= now_utc
+
+
+def _reserve_slack_reminder(
+    cursor,
+    *,
+    run_id,
+    item,
+    rule,
+    scheduled_at,
+    timezone_name,
+    cycle_id,
+    message,
+    reserved_at,
+):
+    cursor.execute(
+        """
+        SELECT
+            rl.id,
+            rl.status,
+            rl.retry_count,
+            (
+                SELECT COUNT(*)
+                FROM reminder_log_attempts AS attempts
+                WHERE attempts.reminder_log_id = rl.id
+            ) AS attempt_count
+        FROM reminder_log AS rl
+        WHERE rl.item_record_id = %s
+            AND rl.reminder_rule_id = %s
+            AND rl.renewal_cycle_id <=> %s
+            AND rl.channel = 'slack'
+        FOR UPDATE
+        """,
+        (item["item_record_id"], rule["id"], cycle_id),
+    )
+    existing = cursor.fetchone()
+    if existing is not None and not (
+        existing["status"] in {"scheduled", "skipped"}
+        and not int(existing["attempt_count"] or 0)
+    ):
+        reason = (
+            "Already sent - Slack reminder has already been sent for this "
+            "reminder cycle."
+            if existing["status"] in {"sent", "delivered"}
+            else "A delivery attempt or reservation already exists for this reminder cycle."
+        )
+        return None, reason
+
+    if existing is None:
+        cursor.execute(
+            """
+            INSERT INTO reminder_log (
+                scheduler_run_id,
+                item_record_id,
+                employee_id,
+                recipient_id,
+                reminder_rule_id,
+                channel,
+                renewal_cycle_id,
+                scheduled_date,
+                scheduled_time,
+                timezone_snapshot,
+                status,
+                retry_count,
+                error_message,
+                recipient_snapshot,
+                message_snapshot
+            )
+            VALUES (%s, %s, %s, %s, %s, 'slack', %s, %s, %s, %s,
+                    'pending', 0, NULL, %s, %s)
+            """,
+            (
+                run_id,
+                item["item_record_id"],
+                item.get("employee_id"),
+                item.get("slack_recipient_id"),
+                rule["id"],
+                cycle_id,
+                scheduled_at.date(),
+                scheduled_at.time(),
+                timezone_name,
+                item.get("slack_channel"),
+                message,
+            ),
+        )
+        reminder_log_id = cursor.lastrowid
+        attempt_number = 1
+    else:
+        reminder_log_id = existing["id"]
+        attempt_number = int(existing["retry_count"] or 0) + 1
+        cursor.execute(
+            """
+            UPDATE reminder_log
+            SET scheduler_run_id = %s,
+                employee_id = %s,
+                recipient_id = %s,
+                scheduled_date = %s,
+                scheduled_time = %s,
+                timezone_snapshot = %s,
+                status = 'pending',
+                retry_count = %s,
+                error_message = NULL,
+                recipient_snapshot = %s,
+                message_snapshot = %s
+            WHERE id = %s
+                AND status IN ('scheduled', 'skipped')
+            """,
+            (
+                run_id,
+                item.get("employee_id"),
+                item.get("slack_recipient_id"),
+                scheduled_at.date(),
+                scheduled_at.time(),
+                timezone_name,
+                attempt_number - 1,
+                item.get("slack_channel"),
+                message,
+                reminder_log_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return None, "The scheduled reminder was reserved by another run."
+
+    cursor.execute(
+        """
+        INSERT INTO reminder_log_attempts (
+            reminder_log_id,
+            attempt_number,
+            attempted_at,
+            status
+        )
+        VALUES (%s, %s, %s, 'pending')
+        """,
+        (reminder_log_id, attempt_number, reserved_at),
+    )
+    return {
+        "reminder_log_id": reminder_log_id,
+        "attempt_number": attempt_number,
+        "reserved_at": reserved_at,
+    }, None
+
+
+def _reserve_slack_retry(cursor, candidate, run_id, reserved_at):
+    attempt_number = int(candidate["retry_count"]) + 1
+    cursor.execute(
+        """
+        UPDATE reminder_log
+        SET status = 'pending',
+            scheduler_run_id = %s,
+            recipient_snapshot = %s
+        WHERE id = %s
+            AND status = 'retrying'
+            AND retry_count = %s
+        """,
+        (
+            run_id,
+            candidate.get("slack_channel"),
+            candidate["reminder_log_id"],
+            candidate["retry_count"],
+        ),
+    )
+    if cursor.rowcount != 1:
+        return None, "The retry was reserved by another scheduler run."
+    cursor.execute(
+        """
+        INSERT INTO reminder_log_attempts (
+            reminder_log_id,
+            attempt_number,
+            attempted_at,
+            status
+        )
+        VALUES (%s, %s, %s, 'pending')
+        """,
+        (candidate["reminder_log_id"], attempt_number, reserved_at),
+    )
+    return {
+        "reminder_log_id": candidate["reminder_log_id"],
+        "attempt_number": attempt_number,
+        "reserved_at": reserved_at,
+    }, None
+
+
+def _recover_stale_pending_reminders(cursor, now_utc):
+    cursor.execute(
+        """
+        SELECT
+            rl.id AS reminder_log_id,
+            rl.scheduler_run_id,
+            rl.retry_count,
+            rl.timezone_snapshot,
+            latest.id AS attempt_id,
+            latest.attempt_number,
+            latest.attempted_at,
+            sr.timezone_snapshot AS run_timezone_snapshot
+        FROM reminder_log AS rl
+        JOIN scheduler_runs AS sr
+            ON sr.id = rl.scheduler_run_id
+            AND sr.run_type = 'automatic'
+            AND sr.status = 'running'
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = rl.id
+            AND latest.attempt_number = (
+                SELECT MAX(previous_attempt.attempt_number)
+                FROM reminder_log_attempts AS previous_attempt
+                WHERE previous_attempt.reminder_log_id = rl.id
+            )
+        WHERE rl.channel = 'slack'
+            AND rl.status = 'pending'
+            AND latest.status = 'pending'
+        ORDER BY latest.attempted_at, rl.id
+        FOR UPDATE
+        """
+    )
+    stale_reminders = cursor.fetchall()
+    recovered_by_run = {}
+
+    for reminder in stale_reminders:
+        reserved_at_utc = _attempt_time_utc(
+            reminder["attempted_at"],
+            reminder["timezone_snapshot"],
+        )
+        if now_utc - reserved_at_utc < SLACK_PENDING_STALE_AFTER:
+            continue
+
+        cursor.execute(
+            """
+            UPDATE reminder_log_attempts
+            SET status = 'failed',
+                error_message = %s
+            WHERE id = %s
+                AND status = 'pending'
+            """,
+            (SLACK_PENDING_OUTCOME_UNKNOWN, reminder["attempt_id"]),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("The stale Slack attempt was not reconciled.")
+        cursor.execute(
+            """
+            UPDATE reminder_log
+            SET status = 'failed',
+                retry_count = GREATEST(retry_count, %s),
+                error_message = %s
+            WHERE id = %s
+                AND status = 'pending'
+            """,
+            (
+                reminder["attempt_number"],
+                SLACK_PENDING_OUTCOME_UNKNOWN,
+                reminder["reminder_log_id"],
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("The stale reminder log was not reconciled.")
+
+        run_recovery = recovered_by_run.setdefault(
+            reminder["scheduler_run_id"],
+            {
+                "count": 0,
+                "timezone_snapshot": reminder["run_timezone_snapshot"],
+            },
+        )
+        run_recovery["count"] += 1
+
+    for scheduler_run_id, recovery in recovered_by_run.items():
+        completed_at = now_utc.astimezone(
+            ZoneInfo(recovery["timezone_snapshot"])
+        ).replace(tzinfo=None)
+        cursor.execute(
+            """
+            UPDATE scheduler_runs
+            SET completed_at = %s,
+                status = 'failed',
+                notifications_processed = notifications_processed + %s,
+                failed = failed + %s,
+                error_message = COALESCE(error_message, %s)
+            WHERE id = %s
+                AND run_type = 'automatic'
+                AND status = 'running'
+            """,
+            (
+                completed_at,
+                recovery["count"],
+                recovery["count"],
+                SLACK_PENDING_OUTCOME_UNKNOWN,
+                scheduler_run_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("The abandoned Slack scheduler run was not reconciled.")
+
+    return sum(recovery["count"] for recovery in recovered_by_run.values())
+
+
+def _retry_error_message(error):
+    code = str((error or {}).get("code") or "slack_delivery_failed")
+    detail = str((error or {}).get("detail") or "Slack rejected the message.")
+    return detail, code
+
+
+def _is_retryable_slack_error(error):
+    code = _retry_error_message(error)[1].lower()
+    return code in {
+        "internal_error",
+        "network_error",
+        "ratelimited",
+        "request_timeout",
+        "service_unavailable",
+        "timeout",
+    }
+
+
+def _record_slack_attempt(
+    cursor,
+    *,
+    admin_id,
+    run_id,
+    reservation,
+    delivery,
+    attempted_at,
+    completed_at,
+):
+    item = reservation["item"]
+    rule = reservation["rule"]
+    attempt_number = reservation["attempt_number"]
+    success = bool(delivery["success"])
+    retryable = (
+        not success
+        and attempt_number < SLACK_MAX_ATTEMPTS
+        and _is_retryable_slack_error(delivery.get("error"))
+    )
+    status = "sent" if success else "retrying" if retryable else "failed"
+    error_message = (
+        None
+        if success
+        else _retry_error_message(delivery.get("error"))[0]
+    )
+    cursor.execute(
+        """
+        UPDATE reminder_log_attempts
+        SET attempted_at = %s,
+            status = %s,
+            error_message = %s,
+            provider_message_id = %s
+        WHERE reminder_log_id = %s
+            AND attempt_number = %s
+            AND status = 'pending'
+        """,
+        (
+            attempted_at,
+            "sent" if success else "failed",
+            error_message,
+            delivery.get("provider_message_id") if success else None,
+            reservation["reminder_log_id"],
+            attempt_number,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("The pending Slack attempt was not updated.")
+    cursor.execute(
+        """
+        UPDATE reminder_log
+        SET status = %s,
+            sent_at = %s,
+            delivered_at = %s,
+            retry_count = %s,
+            error_message = %s,
+            recipient_snapshot = %s,
+            message_snapshot = %s
+        WHERE id = %s
+            AND status = 'pending'
+        """,
+        (
+            status,
+            completed_at if success else None,
+            completed_at if success else None,
+            attempt_number,
+            error_message,
+            delivery.get("channel"),
+            reservation["message"],
+            reservation["reminder_log_id"],
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("The pending Slack reminder was not updated.")
+
+    attempt_status = "sent" if success else "failed"
+    record_activity(
+        cursor,
+        admin_id,
+        "Notifications",
+        "Slack Reminder Attempt",
+        (
+            f"Slack reminder attempt {attempt_number} for {item['item_name']} "
+            f"was {attempt_status}."
+            + (
+                f" Employee: {item['employee_name']}."
+                if item.get("employee_name")
+                else ""
+            )
+        ),
+        entity_type="reminder",
+        entity_id=reservation["reminder_log_id"],
+        employee_id=item.get("employee_id"),
+        item_record_id=item["item_record_id"],
+        scheduler_run_id=run_id,
+        details={
+            "channel": delivery.get("channel") or "slack",
+            "attempt_number": attempt_number,
+            "delivery_result": attempt_status,
+            "failure_reason": error_message,
+            "provider_message_id": delivery.get("provider_message_id"),
+            "renewal_cycle_id": item.get("renewal_cycle_id"),
+            "employee_name": item.get("employee_name"),
+            "item_name": item["item_name"],
+            "reminder_rule": rule["name"],
+            "error_code": (
+                None
+                if delivery["success"]
+                else _retry_error_message(delivery.get("error"))[1]
+            ),
+        },
+    )
+    return status, error_message, retryable
+
+
+def run_slack_scheduler(
+    admin_id,
+    now=None,
+    *,
+    run_type="manual",
+    include_new_due=True,
+    include_retries=True,
+):
+    if run_type not in {"manual", "automatic"}:
+        raise ValueError("run_type must be 'manual' or 'automatic'.")
+    slack_delivery_enabled = get_slack_configuration().enabled
+    if not slack_delivery_enabled:
+        if run_type == "automatic":
+            return None
+        raise SlackDeliveryDisabledError(
+            "Slack reminder delivery is disabled. Set SLACK_ENABLED=True to enable it."
+        )
+
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT enabled, stop_all_messages
+            FROM scheduler_settings
+            WHERE id = 1
+            FOR UPDATE
+            """
+        )
+        settings = cursor.fetchone()
+        if settings is None:
+            raise SchedulerRecordNotFoundError
+        cursor.execute(
+            """
+            SELECT timezone, reminders_enabled
+            FROM application_settings
+            WHERE id = 1
+            """
+        )
+        app_settings = cursor.fetchone()
+        if app_settings is None:
+            raise SchedulerRecordNotFoundError
+
+        timezone_name = app_settings["timezone"]
+        zone = ZoneInfo(timezone_name)
+        current = now or datetime.now(zone)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=zone)
+        local_now = current.astimezone(zone)
+        local_now_naive = local_now.replace(tzinfo=None)
+        now_utc = local_now.astimezone(timezone.utc)
+        items, _, templates, due = _get_due_reminders(
+            cursor,
+            local_now_naive,
+        )
+        missed_due = []
+        existing_cycles = {}
+
+        if run_type == "automatic":
+            if (
+                not settings["enabled"]
+                or settings["stop_all_messages"]
+                or not app_settings["reminders_enabled"]
+            ):
+                connection.rollback()
+                return None
+            existing_cycles = _get_existing_slack_reminder_statuses(
+                cursor,
+                due,
+            )
+            due, missed_due = _partition_automatic_due_reminders(
+                due,
+                local_now_naive,
+                existing_cycles,
+            )
+            if not include_new_due:
+                due = []
+
+        recovered_pending = (
+            _recover_stale_pending_reminders(cursor, now_utc)
+            if run_type == "automatic"
+            else 0
+        )
+        retry_candidates = (
+            _get_slack_retry_candidates(cursor)
+            if include_retries and slack_delivery_enabled
+            else []
+        )
+        due_retries = [
+            candidate
+            for candidate in retry_candidates
+            if (
+                candidate["current_cycle_id"] != candidate["renewal_cycle_id"]
+                or _is_retry_due(candidate, now_utc)
+            )
+        ]
+        slack_template = templates.get("slack", {})
+        ineligible_due = []
+        for item, rule in due:
+            reason = _slack_ineligibility_reason(item, slack_template)
+            if reason:
+                ineligible_due.append((item, rule, reason))
+
+        missed_candidates = [
+            (item, rule, MISSED_AUTOMATIC_REMINDER_REASON)
+            for item, rule in missed_due
+        ]
+        skip_candidates = missed_candidates + ineligible_due
+        if (
+            run_type == "automatic"
+            and not any(
+                _slack_ineligibility_reason(item, slack_template) is None
+                for item, rule in due
+            )
+            and not due_retries
+            and not recovered_pending
+        ):
+            if not skip_candidates:
+                connection.rollback()
+                return None
+            needs_skip_records = any(
+                (
+                    existing_cycles.get((
+                        item["item_record_id"],
+                        rule["id"],
+                        item.get("renewal_cycle_id"),
+                    )) is None
+                    or (
+                        existing_cycles[(
+                            item["item_record_id"],
+                            rule["id"],
+                            item.get("renewal_cycle_id"),
+                        )].get("status")
+                        != "skipped"
+                    )
+                )
+                for item, rule, _ in skip_candidates
+            )
+            if not needs_skip_records:
+                skipped_reminders = []
+                for item, rule, reason in skip_candidates:
+                    scheduled_at = _scheduled_datetime(
+                        item["expiry_date"],
+                        rule["interval_unit"],
+                        rule["interval_value"],
+                    )
+                    _record_slack_processing_status(
+                        cursor,
+                        run_id=None,
+                        item=item,
+                        rule=rule,
+                        scheduled_at=scheduled_at,
+                        timezone_name=timezone_name,
+                        cycle_id=item.get("renewal_cycle_id"),
+                        status="skipped",
+                        reason=reason,
+                    )
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, reason)
+                    )
+                connection.commit()
+                return {
+                    "id": None,
+                    "executionType": "Automatic Slack Delivery",
+                    "executedAt": local_now.isoformat(),
+                    "timezone": timezone_name,
+                    "totalItemsChecked": len(items),
+                    "remindersFound": len(due) + len(missed_due),
+                    "eligibleReminders": 0,
+                    "notificationsProcessed": 0,
+                    "successfulNotifications": 0,
+                    "failedNotifications": 0,
+                    "recoveredPending": 0,
+                    "retryScheduled": 0,
+                    "skippedDuplicates": 0,
+                    "skippedReminders": skipped_reminders,
+                    "executionStatus": "Completed",
+                    "notificationsPaused": False,
+                    "deliveryEnabled": True,
+                    "message": (
+                        "No Slack messages were sent. "
+                        f"{len(skipped_reminders)} reminders were not eligible "
+                        "for processing."
+                    ),
+                }
+
+        run_status = "completed"
+        paused_reason = None
+        if settings["stop_all_messages"]:
+            run_status = "paused"
+            paused_reason = "Stop All Messages is enabled."
+        elif not app_settings["reminders_enabled"]:
+            run_status = "paused"
+            paused_reason = "Reminders are disabled in application settings."
+
+        cursor.execute(
+            """
+            INSERT INTO scheduler_runs (
+                run_type, started_at, timezone_snapshot, status,
+                triggered_by_admin_id, items_checked, reminders_found
+            )
+            VALUES (%s, %s, %s, 'running', %s, %s, %s)
+            """,
+            (
+                run_type,
+                local_now_naive,
+                timezone_name,
+                admin_id,
+                len(items),
+                len(due) + len(missed_due),
+            ),
+        )
+        run_id = cursor.lastrowid
+
+        eligible_reminders = 0
+        duplicate_skips = 0
+        slack_succeeded = 0
+        slack_failed = recovered_pending
+        retry_scheduled = 0
+        skipped_reminders = []
+        reservations = []
+
+        for item, rule in missed_due:
+            reason = MISSED_AUTOMATIC_REMINDER_REASON
+            scheduled_at = _scheduled_datetime(
+                item["expiry_date"],
+                rule["interval_unit"],
+                rule["interval_value"],
+            )
+            _record_slack_processing_status(
+                cursor,
+                run_id=run_id,
+                item=item,
+                rule=rule,
+                scheduled_at=scheduled_at,
+                timezone_name=timezone_name,
+                cycle_id=item.get("renewal_cycle_id"),
+                status="skipped",
+                reason=reason,
+            )
+            skipped_reminders.append(
+                _skipped_slack_reminder(item, rule, reason)
+            )
+
+        if run_status == "paused":
+            for item, rule in due:
+                scheduled_at = _scheduled_datetime(
+                    item["expiry_date"],
+                    rule["interval_unit"],
+                    rule["interval_value"],
+                )
+                _record_slack_processing_status(
+                    cursor,
+                    run_id=run_id,
+                    item=item,
+                    rule=rule,
+                    scheduled_at=scheduled_at,
+                    timezone_name=timezone_name,
+                    cycle_id=item.get("renewal_cycle_id"),
+                    status="skipped",
+                    reason=paused_reason,
+                )
+                skipped_reminders.append(
+                    _skipped_slack_reminder(item, rule, paused_reason)
+                )
+            skipped_reminders.extend(
+                _skipped_slack_reminder(
+                    {
+                        "item_record_id": candidate["item_record_id"],
+                        "item_name": candidate["item_name"],
+                        "employee_name": candidate["employee_name"],
+                    },
+                    {"name": candidate["rule_name"]},
+                    paused_reason,
+                )
+                for candidate in due_retries
+            )
+        else:
+            for item, rule in due:
+                reason = _slack_ineligibility_reason(item, slack_template)
+
+                if reason:
+                    scheduled_at = _scheduled_datetime(
+                        item["expiry_date"],
+                        rule["interval_unit"],
+                        rule["interval_value"],
+                    )
+                    _record_slack_processing_status(
+                        cursor,
+                        run_id=run_id,
+                        item=item,
+                        rule=rule,
+                        scheduled_at=scheduled_at,
+                        timezone_name=timezone_name,
+                        cycle_id=item.get("renewal_cycle_id"),
+                        status="skipped",
+                        reason=reason,
+                    )
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, reason)
+                    )
+                    continue
+
+                scheduled_at = _scheduled_datetime(
+                    item["expiry_date"],
+                    rule["interval_unit"],
+                    rule["interval_value"],
+                )
+                slack_destination = _slack_destination(item["slack_channel"])
+                eligible_reminders += 1
+                slack_item = {
+                    **item,
+                    "employee_id": item["slack_employee_id"],
+                    "employee_name": item["slack_employee_name"],
+                }
+                message = render_template(
+                    slack_template["body"],
+                    {**slack_item, "rule_name": rule["name"]},
+                    source_timezone=timezone_name,
+                )
+                reservation, skip_reason = _reserve_slack_reminder(
+                    cursor,
+                    run_id=run_id,
+                    item=slack_item,
+                    rule=rule,
+                    scheduled_at=scheduled_at,
+                    timezone_name=timezone_name,
+                    cycle_id=item["renewal_cycle_id"],
+                    message=message,
+                    reserved_at=local_now_naive,
+                )
+                if skip_reason:
+                    duplicate_skips += 1
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, skip_reason)
+                    )
+                    continue
+
+                reservations.append({
+                    **reservation,
+                    "scheduled_at": scheduled_at,
+                    "item": slack_item,
+                    "rule": rule,
+                    "message": message,
+                    "timezone_name": timezone_name,
+                    "recipient": {
+                        "status": item["slack_recipient_status"],
+                        "slack_enabled": bool(item["slack_recipient_enabled"]),
+                        "slack_channel": slack_destination,
+                    },
+                })
+
+            for candidate in due_retries:
+                item = {
+                    "item_record_id": candidate["item_record_id"],
+                    "item_id": candidate["item_id"],
+                    "item_name": candidate["item_name"],
+                    "employee_id": candidate["employee_id"],
+                    "employee_name": candidate.get("employee_name"),
+                    "slack_recipient_id": candidate["recipient_id"],
+                    "renewal_cycle_id": candidate["renewal_cycle_id"],
+                }
+                rule = {
+                    "id": candidate["reminder_rule_id"],
+                    "name": candidate["rule_name"],
+                }
+                if candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
+                    reason = "Retry cancelled because the item renewal cycle changed."
+                    cursor.execute(
+                        """
+                        UPDATE reminder_log
+                        SET status = 'failed',
+                            error_message = %s
+                        WHERE id = %s AND status = 'retrying'
+                        """,
+                        (reason, candidate["reminder_log_id"]),
+                    )
+                    record_activity(
+                        cursor,
+                        admin_id,
+                        "Notifications",
+                        "Slack Retry Cancelled",
+                        reason,
+                        entity_type="reminder",
+                        entity_id=candidate["reminder_log_id"],
+                        employee_id=item["employee_id"],
+                        item_record_id=item["item_record_id"],
+                        scheduler_run_id=run_id,
+                        details={
+                            "channel": "slack",
+                            "delivery_result": "failed",
+                            "failure_reason": reason,
+                            "renewal_cycle_id": candidate["renewal_cycle_id"],
+                            "employee_name": item["employee_name"],
+                            "item_name": item["item_name"],
+                            "reminder_rule": rule["name"],
+                        },
+                    )
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, reason)
+                    )
+                    continue
+
+                retry_destination = _slack_destination(
+                    candidate["slack_channel"]
+                )
+                if (
+                    not candidate["recipient_id"]
+                    or candidate["recipient_status"] != "active"
+                ):
+                    reason = (
+                        "Retry stopped because the matched company-and-item "
+                        "recipient is no longer active."
+                    )
+                elif not candidate["slack_enabled"]:
+                    reason = (
+                        "Retry stopped because Slack is disabled for the "
+                        "matched recipient."
+                    )
+                elif not retry_destination:
+                    reason = (
+                        "Retry stopped because the matched recipient has no "
+                        "configured Slack channel."
+                    )
+                else:
+                    reason = None
+                if (
+                    not slack_template.get("enabled", False)
+                    or not candidate["rule_enabled"]
+                ):
+                    reason = "The Slack template or reminder rule is disabled."
+                if reason:
+                    cursor.execute(
+                        """
+                        UPDATE reminder_log
+                        SET status = 'failed',
+                            error_message = %s
+                        WHERE id = %s AND status = 'retrying'
+                        """,
+                        (reason, candidate["reminder_log_id"]),
+                    )
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, reason)
+                    )
+                    continue
+
+                eligible_reminders += 1
+                retry_time = now_utc.astimezone(
+                    ZoneInfo(candidate["timezone_snapshot"])
+                ).replace(tzinfo=None)
+                retry_reservation, skip_reason = _reserve_slack_retry(
+                    cursor,
+                    candidate,
+                    run_id,
+                    retry_time,
+                )
+                if skip_reason:
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, skip_reason)
+                    )
+                    continue
+                reservations.append({
+                    **retry_reservation,
+                    "scheduled_at": datetime.combine(
+                        candidate["scheduled_date"],
+                        _as_time(candidate["scheduled_time"]),
+                    ),
+                    "item": item,
+                    "rule": rule,
+                    "message": format_slack_message_dates(
+                        candidate["message_snapshot"],
+                        source_timezone=candidate["timezone_snapshot"],
+                    ),
+                    "timezone_name": candidate["timezone_snapshot"],
+                    "recipient": {
+                        "status": candidate["recipient_status"],
+                        "slack_enabled": bool(candidate["slack_enabled"]),
+                        "slack_channel": retry_destination,
+                    },
+                })
+
+        # Commit reservations before calling Slack so concurrent runs cannot repeat them.
+        connection.commit()
+
+        for reservation in reservations:
+            started_at_utc = (
+                now_utc
+                if now is not None
+                else datetime.now(timezone.utc)
+            )
+            attempted_at = started_at_utc.astimezone(
+                ZoneInfo(reservation["timezone_name"])
+            ).replace(tzinfo=None)
+            delivery = send_slack_message(
+                reservation["recipient"],
+                reservation["message"],
+            )
+            completed_at_utc = (
+                now_utc
+                if now is not None
+                else datetime.now(timezone.utc)
+            )
+            completed_at = completed_at_utc.astimezone(
+                ZoneInfo(reservation["timezone_name"])
+            ).replace(tzinfo=None)
+            status, _, retry_was_scheduled = _record_slack_attempt(
+                cursor,
+                admin_id=admin_id,
+                run_id=run_id,
+                reservation=reservation,
+                delivery=delivery,
+                attempted_at=attempted_at,
+                completed_at=completed_at,
+            )
+            if status == "sent":
+                slack_succeeded += 1
+            else:
+                slack_failed += 1
+                if retry_was_scheduled:
+                    retry_scheduled += 1
+            connection.commit()
+
+        if slack_failed:
+            run_status = "completed_with_failures"
+
+        if run_type == "manual":
+            cursor.execute(
+                """
+                UPDATE scheduler_settings
+                SET last_execution_at = %s
+                WHERE id = 1
+                """,
+                (local_now_naive,),
+            )
+        elif due or missed_due or due_retries or recovered_pending:
+            cursor.execute(
+                """
+                UPDATE scheduler_settings
+                SET last_execution_at = %s
+                WHERE id = 1
+                """,
+                (local_now_naive,),
+            )
+        cursor.execute(
+            """
+            UPDATE scheduler_runs
+            SET completed_at = %s,
+                status = %s,
+                items_checked = %s,
+                reminders_found = %s,
+                notifications_processed = %s,
+                succeeded = %s,
+                failed = %s,
+                duplicate_skips = %s,
+                error_message = %s
+            WHERE id = %s
+            """,
+            (
+                local_now_naive,
+                run_status,
+                len(items),
+                len(due) + len(missed_due) + len(due_retries),
+                len(reservations) + recovered_pending,
+                slack_succeeded,
+                slack_failed,
+                duplicate_skips,
+                paused_reason,
+                run_id,
+            ),
+        )
+        record_activity(
+            cursor,
+            admin_id,
+            "Scheduler",
+            "Slack Reminder Delivery Run",
+            (
+                f"Slack delivery run checked {len(items)} items and found "
+                f"{len(due) + len(missed_due) + len(due_retries)} due reminders: "
+                f"{slack_succeeded} sent, {slack_failed} failed, "
+                f"{len(skipped_reminders)} skipped."
+            ),
+            entity_type="scheduler_run",
+            entity_id=run_id,
+            scheduler_run_id=run_id,
+            details={
+                "delivery_channel": "slack",
+                "items_checked": len(items),
+                "reminders_found": len(due) + len(missed_due) + len(due_retries),
+                "eligible_reminders": eligible_reminders,
+                "sent": slack_succeeded,
+                "failed": slack_failed,
+                "recovered_pending": recovered_pending,
+                "retry_scheduled": retry_scheduled,
+                "skipped": len(skipped_reminders),
+                "duplicate_skips": duplicate_skips,
+            },
+        )
+        connection.commit()
+
+        return {
+            "id": str(run_id),
+            "executionType": (
+                "Automatic Slack Delivery"
+                if run_type == "automatic"
+                else "Manual Slack Delivery"
+            ),
+            "executedAt": local_now.isoformat(),
+            "timezone": timezone_name,
+            "totalItemsChecked": len(items),
+            "remindersFound": len(due) + len(missed_due) + len(due_retries),
+            "eligibleReminders": eligible_reminders,
+            "notificationsProcessed": len(reservations) + recovered_pending,
+            "successfulNotifications": slack_succeeded,
+            "failedNotifications": slack_failed,
+            "recoveredPending": recovered_pending,
+            "retryScheduled": retry_scheduled,
+            "skippedDuplicates": duplicate_skips,
+            "skippedReminders": skipped_reminders,
+            "executionStatus": run_status.replace("_", " ").title(),
+            "notificationsPaused": run_status == "paused",
+            "deliveryEnabled": True,
+            "message": (
+                f"Slack run completed: {slack_succeeded} sent, "
+                f"{slack_failed} failed ({retry_scheduled} retry scheduled), "
+                f"{len(skipped_reminders)} skipped."
+            ),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()

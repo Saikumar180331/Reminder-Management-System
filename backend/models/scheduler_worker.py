@@ -1,0 +1,163 @@
+import atexit
+import hashlib
+import logging
+import os
+import threading
+from datetime import datetime, timezone
+
+from apscheduler.schedulers.background import BackgroundScheduler
+
+from database import get_db_connection
+from models.scheduler_model import (
+    SCHEDULER_POLL_INTERVAL_SECONDS,
+    SlackDeliveryDisabledError,
+    run_slack_scheduler,
+)
+
+
+logger = logging.getLogger(__name__)
+DATABASE_LOCK_SCOPE = hashlib.sha256(
+    os.getenv("MYSQL_DATABASE", "").encode("utf-8")
+).hexdigest()[:12]
+LOCK_NAME = f"rms_slack_scheduler_{DATABASE_LOCK_SCOPE}"
+LEADER_RETRY_SECONDS = 10
+LOCK_HEARTBEAT_SECONDS = 15
+JOB_INTERVAL_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS
+
+
+class SchedulerWorker:
+    def __init__(self, app):
+        self.app = app
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run,
+            name="slack-scheduler-leader",
+            daemon=True,
+        )
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=20)
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            connection = get_db_connection()
+            if connection is None:
+                self.stop_event.wait(LEADER_RETRY_SECONDS)
+                continue
+
+            scheduler = None
+            cursor = None
+            try:
+                cursor = connection.cursor(dictionary=True)
+                cursor.execute("SELECT GET_LOCK(%s, 0) AS acquired", (LOCK_NAME,))
+                if int(cursor.fetchone()["acquired"] or 0) != 1:
+                    self.stop_event.wait(LEADER_RETRY_SECONDS)
+                    continue
+
+                logger.info("Automatic Slack scheduler acquired the leader lock.")
+                scheduler = self._start_scheduler()
+                while not self.stop_event.wait(LOCK_HEARTBEAT_SECONDS):
+                    cursor.execute(
+                        """
+                        SELECT CONNECTION_ID() AS connection_id,
+                               IS_USED_LOCK(%s) AS lock_owner
+                        """,
+                        (LOCK_NAME,),
+                    )
+                    lock_state = cursor.fetchone()
+                    if (
+                        lock_state is None
+                        or lock_state["lock_owner"] != lock_state["connection_id"]
+                    ):
+                        logger.error(
+                            "Automatic Slack scheduler lost its MySQL leader lock."
+                        )
+                        break
+            except Exception:
+                logger.exception("Automatic Slack scheduler worker failed.")
+            finally:
+                try:
+                    if scheduler is not None and scheduler.running:
+                        scheduler.shutdown(wait=True)
+                except Exception:
+                    logger.exception("Automatic Slack scheduler shutdown failed.")
+                if cursor is not None:
+                    try:
+                        cursor.execute("SELECT RELEASE_LOCK(%s)", (LOCK_NAME,))
+                    except Exception:
+                        logger.warning(
+                            "Automatic Slack scheduler could not release its MySQL lock."
+                        )
+                    try:
+                        cursor.close()
+                    except Exception:
+                        logger.warning("Automatic Slack scheduler cursor close failed.")
+                try:
+                    connection.close()
+                except Exception:
+                    logger.warning("Automatic Slack scheduler connection close failed.")
+
+            self.stop_event.wait(LEADER_RETRY_SECONDS)
+
+    def _start_scheduler(self):
+        scheduler = BackgroundScheduler(
+            timezone="UTC",
+            job_defaults={"coalesce": True, "max_instances": 1},
+        )
+        scheduler.add_job(
+            self._run_due_reminders,
+            trigger="interval",
+            seconds=JOB_INTERVAL_SECONDS,
+            id="automatic_slack_reminders",
+            next_run_time=datetime.now(timezone.utc),
+            misfire_grace_time=JOB_INTERVAL_SECONDS,
+            replace_existing=True,
+        )
+        scheduler.start()
+        return scheduler
+
+    def _run_due_reminders(self):
+        with self.app.app_context():
+            try:
+                result = run_slack_scheduler(
+                    None,
+                    run_type="automatic",
+                    include_new_due=True,
+                    include_retries=True,
+                )
+                if result is not None:
+                    self.app.logger.info(
+                        "Automatic Slack run completed: %s sent, %s failed, "
+                        "%s retry scheduled, %s skipped.",
+                        result["successfulNotifications"],
+                        result["failedNotifications"],
+                        result["retryScheduled"],
+                        len(result["skippedReminders"]),
+                    )
+            except SlackDeliveryDisabledError:
+                return
+            except Exception:
+                self.app.logger.exception("Automatic Slack delivery run failed.")
+
+
+def start_background_scheduler(app):
+    existing = app.extensions.get("background_scheduler_worker")
+    if existing is not None:
+        return existing
+
+    worker = SchedulerWorker(app)
+    app.extensions["background_scheduler_worker"] = worker
+    worker.start()
+    atexit.register(worker.stop)
+    return worker
+
+
+def stop_background_scheduler(app):
+    worker = app.extensions.get("background_scheduler_worker")
+    if worker is not None:
+        worker.stop()

@@ -1,9 +1,15 @@
 
-import react from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
 
-export default defineConfig({
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig(({ command }) => ({
   plugins: [react()],
-  base: '/Reminder-Management-System/',
-})
-
+  server: {
+    host: "127.0.0.1"
+  },
+  base:
+    command === "build"
+      ? "/Reminder-Management-System/"
+      : "/"
+}));

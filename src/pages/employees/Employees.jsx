@@ -1,6 +1,8 @@
 
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useEmployees } from "../../context/useEmployees";
+import { apiFetch } from "../../services/apiClient";
 
 import {
   UserPlus,
@@ -15,12 +17,12 @@ import {
 import DeleteEmployee from "./DeleteEmployee";
 import "../../styles/employees.css";
 
-const API_URL = "http://127.0.0.1:5000/api/employees";
+const API_URL = "/api/employees";
 
 function Employees() {
   const navigate = useNavigate();
+  const { employees, setEmployees } = useEmployees();
 
-  const [employees, setEmployees] = useState([]);
   const [searchTerm, setSearchTerm] = useState("");
   const [deleteEmployee, setDeleteEmployee] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -33,7 +35,7 @@ function Employees() {
       setLoading(true);
       setError("");
 
-      const response = await fetch(API_URL, {
+      const response = await apiFetch(API_URL, {
         method: "GET",
         credentials: "include"
       });
@@ -46,7 +48,11 @@ function Employees() {
         );
       }
 
-      setEmployees(Array.isArray(data) ? data : []);
+      if (!Array.isArray(data)) {
+        throw new Error("The employee server returned an invalid list.");
+      }
+
+      setEmployees(data);
 
     } catch (error) {
       console.error("Loading employees:", error);
@@ -81,7 +87,7 @@ function Employees() {
       setError("");
       setMessage("");
 
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}/${deleteEmployee.id}`,
         {
           method: "DELETE",
@@ -95,13 +101,14 @@ function Employees() {
         throw new Error(data.message || "Unable to delete employee.");
       }
 
-      setEmployees((previous) =>
-        previous.filter(
-          (employee) => employee.id !== deleteEmployee.id
-        )
+      const updatedEmployees = employees.filter(
+        employee => employee.id !== deleteEmployee.id
       );
+      setEmployees(updatedEmployees);
 
-      setMessage(data.message);
+      setMessage(previousMessage =>
+        previousMessage || data.message
+      );
       setDeleteEmployee(null);
 
     } catch (error) {

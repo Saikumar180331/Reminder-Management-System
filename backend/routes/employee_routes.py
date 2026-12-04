@@ -1,7 +1,8 @@
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, request, jsonify, session
 from mysql.connector import IntegrityError
 
+from routes.auth import admin_required
 from models.employee_model import (
     get_all_employees,
     get_employee_by_id,
@@ -21,13 +22,17 @@ def normalize_phone(phone):
 
 # GET ALL EMPLOYEES
 @employee_bp.route("/api/employees", methods=["GET"])
+@admin_required
 def get_employees():
     try:
         employees = get_all_employees()
         return jsonify(employees), 200
 
     except Exception as error:
-        print("GET EMPLOYEES ERROR:", error)
+        current_app.logger.error(
+            "Employee list request failed (%s).",
+            type(error).__name__,
+        )
         return jsonify({
             "message": "Unable to retrieve employees."
         }), 500
@@ -35,6 +40,7 @@ def get_employees():
 
 # ADD EMPLOYEE
 @employee_bp.route("/api/employees", methods=["POST"])
+@admin_required
 def create_employee():
     data = request.get_json(silent=True) or {}
 
@@ -58,7 +64,12 @@ def create_employee():
                 "message": "This phone number is already registered."
             }), 409
 
-        employee_id = add_employee(name, email, phone)
+        employee_id = add_employee(
+            name,
+            email,
+            phone,
+            admin_id=session.get("admin_id"),
+        )
 
         return jsonify({
             "message": "Employee added successfully.",
@@ -71,7 +82,10 @@ def create_employee():
         }), 409
 
     except Exception as error:
-        print("ADD EMPLOYEE ERROR:", error)
+        current_app.logger.error(
+            "Employee creation failed (%s).",
+            type(error).__name__,
+        )
 
         return jsonify({
             "message": "Unable to add employee. Check backend logs."
@@ -80,6 +94,7 @@ def create_employee():
 
 # GET EMPLOYEE BY ID
 @employee_bp.route("/api/employees/<int:employee_id>", methods=["GET"])
+@admin_required
 def get_employee(employee_id):
     try:
         employee = get_employee_by_id(employee_id)
@@ -92,7 +107,10 @@ def get_employee(employee_id):
         return jsonify(employee), 200
 
     except Exception as error:
-        print("GET EMPLOYEE ERROR:", error)
+        current_app.logger.error(
+            "Employee details request failed (%s).",
+            type(error).__name__,
+        )
 
         return jsonify({
             "message": "Unable to retrieve employee."
@@ -101,6 +119,7 @@ def get_employee(employee_id):
 
 # UPDATE EMPLOYEE
 @employee_bp.route("/api/employees/<int:employee_id>", methods=["PUT"])
+@admin_required
 def edit_employee(employee_id):
     data = request.get_json(silent=True) or {}
 
@@ -131,7 +150,13 @@ def edit_employee(employee_id):
                 "message": "This phone number is already registered."
             }), 409
 
-        update_employee(employee_id, name, email, phone)
+        update_employee(
+            employee_id,
+            name,
+            email,
+            phone,
+            admin_id=session.get("admin_id"),
+        )
 
         return jsonify({
             "message": "Employee updated successfully."
@@ -143,7 +168,10 @@ def edit_employee(employee_id):
         }), 409
 
     except Exception as error:
-        print("UPDATE EMPLOYEE ERROR:", error)
+        current_app.logger.error(
+            "Employee update failed (%s).",
+            type(error).__name__,
+        )
 
         return jsonify({
             "message": "Unable to update employee."
@@ -152,21 +180,28 @@ def edit_employee(employee_id):
 
 # DELETE EMPLOYEE
 @employee_bp.route("/api/employees/<int:employee_id>", methods=["DELETE"])
+@admin_required
 def remove_employee(employee_id):
     try:
-        deleted = delete_employee(employee_id)
+        deleted = delete_employee(
+            employee_id,
+            admin_id=session.get("admin_id"),
+        )
 
         if not deleted:
             return jsonify({
                 "message": "Employee not found."
-            }), 404
+           }), 404
 
         return jsonify({
             "message": "Employee deleted successfully."
         }), 200
 
     except Exception as error:
-        print("DELETE EMPLOYEE ERROR:", error)
+        current_app.logger.error(
+            "Employee deletion failed (%s).",
+            type(error).__name__,
+        )
 
         return jsonify({
             "message": "Unable to delete employee."

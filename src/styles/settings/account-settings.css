@@ -1,0 +1,47 @@
+.account-settings-profile {
+  align-items: center;
+  background: var(--settings-subtle);
+  border: 1px solid var(--settings-border);
+  border-radius: 9px;
+  display: flex;
+  gap: 13px;
+  padding: 14px;
+}
+
+.account-settings-avatar {
+  align-items: center;
+  background: var(--settings-accent-soft);
+  border-radius: 50%;
+  color: var(--settings-accent);
+  display: flex;
+  font-size: 19px;
+  font-weight: 700;
+  height: 44px;
+  justify-content: center;
+  width: 44px;
+}
+
+.account-settings-profile div:last-child {
+  display: grid;
+  gap: 4px;
+}
+
+.account-settings-profile strong {
+  color: var(--settings-text);
+  font-size: 14px;
+}
+
+.account-settings-profile span {
+  color: var(--settings-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.account-settings-security-note {
+  background: var(--settings-subtle);
+  border-left: 3px solid var(--settings-accent);
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 11px 13px;
+}

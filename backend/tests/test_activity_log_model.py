@@ -1,0 +1,120 @@
+import json
+import unittest
+from datetime import date
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+import models.activity_log_model as activity_log_model
+from models.activity_log_model import (
+    _ACTIVITY_EVENTS_SQL,
+    _date_range_bounds,
+    _sanitize_details,
+    record_activity,
+    reset_activity_logs,
+)
+
+
+class ActivityLogModelTests(unittest.TestCase):
+    def test_date_range_accounts_for_daylight_saving_transitions(self):
+        start, end = _date_range_bounds(
+            {"start_date": date(2026, 3, 8), "end_date": date(2026, 3, 8)},
+            ZoneInfo("America/New_York"),
+        )
+
+        self.assertEqual(end - start, 23 * 60 * 60 * 1000)
+
+    def test_details_exclude_unapproved_payloads(self):
+        details = _sanitize_details({
+            "fields": ["timezone", "date_format"],
+            "message_snapshot": "template body",
+            "recipient_snapshot": "private address",
+            "provider_message_id": "provider-id",
+        })
+
+        self.assertEqual(
+            details,
+            {
+                "fields": ["timezone", "date_format"],
+                "provider_message_id": "provider-id",
+            },
+        )
+
+    def test_event_query_does_not_read_sensitive_reminder_payloads(self):
+        for field in (
+            "message_snapshot",
+            "recipient_snapshot",
+            "password_hash",
+            "error_message",
+            "provider_message_id",
+        ):
+            self.assertNotIn(field, _ACTIVITY_EVENTS_SQL)
+
+    def test_activity_log_query_excludes_reminder_log_events(self):
+        self.assertIn("FROM activity_logs AS al", _ACTIVITY_EVENTS_SQL)
+        self.assertNotIn("reminder_log", _ACTIVITY_EVENTS_SQL)
+
+    def test_record_activity_uses_parameterized_insert(self):
+        class Cursor:
+            def execute(self, query, values):
+                self.query = query
+                self.values = values
+
+        cursor = Cursor()
+        record_activity(
+            cursor,
+            9,
+            "Items",
+            "Item Added",
+            "Added an item.",
+            entity_type="item",
+            entity_id=12,
+            item_record_id=12,
+            details={"changed_fields": ["item_name"]},
+        )
+
+        self.assertIn("VALUES (%s, %s, %s", cursor.query)
+        self.assertEqual(cursor.values[0:6], (9, "Items", "Item Added", "Added an item.", "item", "12"))
+        self.assertEqual(json.loads(cursor.values[-1]), {"changed_fields": ["item_name"]})
+
+    def test_reset_deletes_only_activity_records_and_commits(self):
+        cursor = Mock()
+        cursor.rowcount = 3
+        connection = Mock()
+        connection.cursor.return_value = cursor
+
+        with patch.object(
+            activity_log_model,
+            "_get_connection",
+            return_value=connection,
+        ):
+            deleted_count = reset_activity_logs()
+
+        self.assertEqual(deleted_count, 3)
+        cursor.execute.assert_called_once_with("DELETE FROM activity_logs")
+        connection.commit.assert_called_once_with()
+        connection.rollback.assert_not_called()
+        cursor.close.assert_called_once_with()
+        connection.close.assert_called_once_with()
+
+    def test_reset_rolls_back_and_surfaces_database_errors(self):
+        cursor = Mock()
+        cursor.execute.side_effect = RuntimeError("delete failed")
+        connection = Mock()
+        connection.cursor.return_value = cursor
+
+        with patch.object(
+            activity_log_model,
+            "_get_connection",
+            return_value=connection,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "delete failed"):
+                reset_activity_logs()
+
+        connection.rollback.assert_called_once_with()
+        connection.commit.assert_not_called()
+        cursor.close.assert_called_once_with()
+        connection.close.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

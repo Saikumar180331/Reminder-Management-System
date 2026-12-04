@@ -1,0 +1,190 @@
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+
+TEST_ENV = {
+    "APP_ENV": "development",
+    "FLASK_DEBUG": "false",
+    "SECRET_KEY": "test-only-secret-key-with-at-least-32-bytes",
+    "MYSQL_HOST": "127.0.0.1",
+    "MYSQL_PORT": "3306",
+    "MYSQL_DATABASE": "reminder_management_test",
+    "MYSQL_USER": "test_user",
+    "MYSQL_PASSWORD": "test_password",
+    "CORS_ORIGINS": "http://127.0.0.1:5173",
+    "BACKGROUND_SCHEDULER_ENABLED": "false",
+}
+os.environ.update(TEST_ENV)
+
+from flask import Flask
+
+import models.scheduler_worker as scheduler_worker
+
+
+class StopAfterWait:
+    def __init__(self):
+        self.waited = False
+
+    def is_set(self):
+        return self.waited
+
+    def wait(self, _seconds):
+        self.waited = True
+        return True
+
+
+class FakeCursor:
+    def __init__(self, acquired):
+        self.acquired = acquired
+        self.executed = []
+
+    def execute(self, query, params=()):
+        self.executed.append((" ".join(query.split()), params))
+
+    def fetchone(self):
+        if self.acquired:
+            return {"acquired": 1}
+        return {"acquired": 0}
+
+    def close(self):
+        pass
+
+
+class FakeConnection:
+    def __init__(self, acquired):
+        self.fake_cursor = FakeCursor(acquired)
+        self.closed = False
+
+    def cursor(self, dictionary=False):
+        if not dictionary:
+            raise AssertionError("Worker lock queries require dictionary rows.")
+        return self.fake_cursor
+
+    def close(self):
+        self.closed = True
+
+
+class SchedulerWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.app = Flask(__name__)
+
+    def test_worker_starts_apscheduler_only_after_acquiring_mysql_lock(self):
+        connection = FakeConnection(acquired=True)
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        fake_scheduler = Mock(running=True)
+
+        def start_scheduler():
+            worker.stop_event.set()
+            return fake_scheduler
+
+        with patch.object(
+            scheduler_worker,
+            "get_db_connection",
+            return_value=connection,
+        ):
+            with patch.object(worker, "_start_scheduler", side_effect=start_scheduler):
+                worker._run()
+
+        executed_sql = [query for query, _params in connection.fake_cursor.executed]
+        self.assertIn("SELECT GET_LOCK(%s, 0) AS acquired", executed_sql[0])
+        self.assertIn("SELECT RELEASE_LOCK(%s)", executed_sql[-1])
+        fake_scheduler.shutdown.assert_called_once_with(wait=True)
+        self.assertTrue(connection.closed)
+
+    def test_worker_does_not_start_scheduler_without_mysql_lock(self):
+        connection = FakeConnection(acquired=False)
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        worker.stop_event = StopAfterWait()
+
+        with patch.object(
+            scheduler_worker,
+            "get_db_connection",
+            return_value=connection,
+        ):
+            with patch.object(worker, "_start_scheduler") as start_scheduler:
+                worker._run()
+
+        start_scheduler.assert_not_called()
+        self.assertTrue(connection.closed)
+
+    def test_apscheduler_uses_a_single_coalesced_interval_job(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        fake_scheduler = Mock()
+        with patch.object(
+            scheduler_worker,
+            "BackgroundScheduler",
+            return_value=fake_scheduler,
+        ) as create_scheduler:
+            result = worker._start_scheduler()
+
+        self.assertIs(result, fake_scheduler)
+        create_scheduler.assert_called_once_with(
+            timezone="UTC",
+            job_defaults={"coalesce": True, "max_instances": 1},
+        )
+        fake_scheduler.add_job.assert_called_once()
+        self.assertEqual(
+            fake_scheduler.add_job.call_args.kwargs["id"],
+            "automatic_slack_reminders",
+        )
+        self.assertEqual(
+            fake_scheduler.add_job.call_args.kwargs["seconds"],
+            scheduler_worker.JOB_INTERVAL_SECONDS,
+        )
+        fake_scheduler.start.assert_called_once_with()
+
+    def test_disabled_slack_still_records_due_processing_without_delivery(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        with patch.object(
+            scheduler_worker,
+            "run_slack_scheduler",
+            return_value={
+                "successfulNotifications": 0,
+                "failedNotifications": 0,
+                "retryScheduled": 0,
+                "skippedReminders": [],
+            },
+        ) as run_slack:
+            worker._run_due_reminders()
+
+        run_slack.assert_called_once_with(
+            None,
+            run_type="automatic",
+            include_new_due=True,
+            include_retries=True,
+        )
+
+    def test_enabled_worker_runs_without_admin_or_frontend_request(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        expected = {
+            "successfulNotifications": 1,
+            "failedNotifications": 0,
+            "retryScheduled": 0,
+            "skippedReminders": [],
+        }
+
+        def run_without_request(admin_id, **kwargs):
+            from flask import has_request_context
+
+            self.assertFalse(has_request_context())
+            self.assertIsNone(admin_id)
+            return expected
+
+        with patch.object(
+            scheduler_worker,
+            "run_slack_scheduler",
+            side_effect=run_without_request,
+        ) as run_slack:
+            worker._run_due_reminders()
+
+        run_slack.assert_called_once_with(
+            None,
+            run_type="automatic",
+            include_new_due=True,
+            include_retries=True,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

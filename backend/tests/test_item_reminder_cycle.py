@@ -1,0 +1,168 @@
+import os
+import unittest
+import uuid
+from datetime import date
+from unittest.mock import Mock, patch
+
+
+TEST_ENV = {
+    "APP_ENV": "development",
+    "FLASK_DEBUG": "false",
+    "SECRET_KEY": "test-only-secret-key-with-at-least-32-bytes",
+    "MYSQL_HOST": "127.0.0.1",
+    "MYSQL_PORT": "3306",
+    "MYSQL_DATABASE": "reminder_management_test",
+    "MYSQL_USER": "test_user",
+    "MYSQL_PASSWORD": "test_password",
+    "CORS_ORIGINS": "http://127.0.0.1:5173",
+}
+os.environ.update(TEST_ENV)
+
+import models.item_model as item_model
+from routes.item_routes import _validate_item_payload
+
+
+def item_record(
+    expiry_date,
+    employee_id=2,
+    company_id=3,
+    cycle_id="cycle-current",
+):
+    return {
+        "id": 11,
+        "item_id": "CERT-11",
+        "item_name": "Certificate",
+        "category": "Certificate",
+        "company_id": company_id,
+        "employee_id": employee_id,
+        "issue_date": date(2025, 1, 1),
+        "expiry_date": expiry_date,
+        "renewal_cycle_id": cycle_id,
+    }
+
+
+class ItemReminderCycleTests(unittest.TestCase):
+    def test_company_validation_supports_legacy_and_active_company_schemas(self):
+        for columns, should_filter_active in (
+            ({"id", "company_name"}, False),
+            ({"id", "company_name", "is_active"}, True),
+        ):
+            with self.subTest(columns=columns):
+                cursor = Mock()
+                cursor.fetchall.return_value = [
+                    {"Field": column}
+                    for column in columns
+                ]
+                cursor.fetchone.return_value = {"id": 3}
+
+                item_model._require_company(cursor, 3, active_only=True)
+
+                company_query = cursor.execute.call_args_list[-1].args[0]
+                self.assertEqual(
+                    "is_active = 1" in company_query,
+                    should_filter_active,
+                )
+
+    def test_item_requires_company_but_allows_no_employee(self):
+        payload = {
+            "item_name": "Certificate",
+            "category": "Certificate",
+            "company_id": "3",
+            "employee_id": None,
+            "issue_date": "2025-01-01",
+            "expiry_date": "2026-12-01",
+        }
+        item = _validate_item_payload(payload)
+
+        self.assertEqual(item["company_id"], 3)
+        self.assertIsNone(item["employee_id"])
+
+    def test_item_payload_without_company_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "company_id must be"):
+            _validate_item_payload({
+                "item_name": "Certificate",
+                "category": "Certificate",
+                "employee_id": None,
+                "issue_date": "2025-01-01",
+                "expiry_date": "2026-12-01",
+            })
+
+    def update_item(self, existing, updated, employee_id=2, expiry_date=None):
+        cursor = Mock()
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch.object(item_model, "_get_connection", return_value=connection):
+            with patch.object(
+                item_model,
+                "_fetch_item",
+                side_effect=[existing, updated],
+            ):
+                with patch.object(item_model, "_require_employee"):
+                    with patch.object(item_model, "record_activity"):
+                        item_model.update_item(
+                            11,
+                            "Certificate",
+                            "Certificate",
+                            existing.get("company_id", 3),
+                            employee_id,
+                            date(2025, 1, 1),
+                            expiry_date or existing["expiry_date"],
+                            admin_id=7,
+                        )
+        return cursor, connection
+
+    def test_expiry_date_change_creates_a_new_cycle_id(self):
+        existing = item_record(date(2026, 12, 1))
+        updated = item_record(date(2027, 1, 1))
+        new_cycle_id = uuid.UUID("11111111-2222-3333-4444-555555555555")
+
+        with patch.object(item_model.uuid, "uuid4", return_value=new_cycle_id):
+            cursor, connection = self.update_item(
+                existing,
+                updated,
+                expiry_date=date(2027, 1, 1),
+            )
+
+        update_call = cursor.execute.call_args
+        self.assertIn("renewal_cycle_id = %s", update_call.args[0])
+        self.assertEqual(update_call.args[1][6], str(new_cycle_id))
+        connection.commit.assert_called_once_with()
+
+    def test_employee_change_creates_a_new_cycle_id(self):
+        existing = item_record(date(2026, 12, 1), employee_id=2)
+        updated = item_record(date(2026, 12, 1), employee_id=3)
+        new_cycle_id = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+        with patch.object(item_model.uuid, "uuid4", return_value=new_cycle_id):
+            cursor, _connection = self.update_item(
+                existing,
+                updated,
+                employee_id=3,
+            )
+
+        self.assertEqual(cursor.execute.call_args.args[1][6], str(new_cycle_id))
+
+    def test_update_preserves_company_and_allows_no_employee(self):
+        existing = item_record(date(2026, 12, 1), employee_id=None)
+        updated = item_record(date(2026, 12, 1), employee_id=None)
+        cursor, connection = self.update_item(
+            existing,
+            updated,
+            employee_id=None,
+        )
+
+        update_values = cursor.execute.call_args.args[1]
+        self.assertEqual(update_values[2], 3)
+        self.assertIsNone(update_values[3])
+        connection.commit.assert_called_once_with()
+
+    def test_unchanged_employee_and_expiry_preserve_cycle_id(self):
+        existing = item_record(date(2026, 12, 1), cycle_id=None)
+        updated = item_record(date(2026, 12, 1), cycle_id=None)
+        cursor, _connection = self.update_item(existing, updated)
+
+        self.assertIsNone(cursor.execute.call_args.args[1][6])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,53 @@
+.reminder-intervals,
+.appearance-theme-options {
+  border: 1px solid var(--settings-border);
+  border-radius: 9px;
+  margin: 0;
+  min-width: 0;
+  padding: 15px;
+}
+
+.reminder-intervals legend,
+.appearance-theme-options legend {
+  color: var(--settings-text);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 0 5px;
+}
+
+.reminder-interval-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.reminder-interval-option {
+  align-items: center;
+  background: var(--settings-subtle);
+  border: 1px solid var(--settings-border);
+  border-radius: 7px;
+  color: var(--settings-text);
+  display: inline-flex;
+  font-size: 12px;
+  gap: 7px;
+  padding: 9px 10px;
+}
+
+.reminder-interval-option input {
+  accent-color: var(--settings-accent);
+}
+
+.reminder-interval-option span {
+  display: grid;
+  gap: 3px;
+}
+
+.reminder-interval-option strong {
+  color: var(--settings-text);
+  font-size: 12px;
+}
+
+.reminder-interval-option small {
+  color: var(--settings-muted);
+  font-size: 11px;
+}

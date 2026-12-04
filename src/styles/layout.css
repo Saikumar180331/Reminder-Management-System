@@ -27,16 +27,6 @@ body {
   z-index: 10;
 }
 
-.header-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  color: #2563eb;
-  font-size: 22px;
-  font-weight: bold;
-  min-width: 150px;
-}
-
 .header-title {
   position: absolute;
   left: 50%;
@@ -47,8 +37,8 @@ body {
 
 .header-title h1 {
   margin: 0;
-  color: #1d4ed8;
-  font-size: 25px;
+  color: #f61e0b;
+  font-size: 35px;
   font-weight: 750;
 }
 
@@ -59,6 +49,10 @@ body {
 }
 
 .header-right {
+  position: absolute;
+  top: 0;
+  right: 25px;
+  height: 90px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -99,6 +93,15 @@ body {
 
 .logout-btn:hover {
   background: #b91c1c;
+}
+
+.logout-error {
+  position: absolute;
+  right: 25px;
+  top: 72px;
+  margin: 0;
+  color: #b91c1c;
+  font-size: 12px;
 }
 
 /* MAIN LAYOUT */
@@ -186,10 +189,6 @@ body {
 /* RESPONSIVE DESIGN */
 
 @media (max-width: 900px) {
-  .header-left {
-    min-width: 70px;
-  }
-
   .header-title h1 {
     font-size: 19px;
   }
@@ -224,12 +223,10 @@ body {
     font-size: 18px;
   }
 
-  .header-left {
-    min-width: 0;
-  }
-
-  .admin-info {
-    display: none;
+  .header-right {
+    top: 12px;
+    right: 12px;
+    height: auto;
   }
 
   .main-layout {

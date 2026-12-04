@@ -2,6 +2,9 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Save, Package } from "lucide-react";
+import { apiFetch } from "../../services/apiClient";
+import { getCalendarSettings } from "../../services/calendarService";
+import { getDateTimeInputValue, normalizeDateTimeInput } from "../../utils/dateUtils";
 import "../../styles/items.css";
 
 const categories = [
@@ -14,55 +17,148 @@ const categories = [
   "Other"
 ];
 
+const ITEM_API = "/api/items";
+const EMPLOYEE_API = "/api/employees";
+const COMPANY_API = "/api/companies";
+
+async function readApiJson(response, action) {
+  const contentType = response.headers.get("content-type") || "";
+  const isJson = contentType.toLowerCase().includes("json");
+  if (!response.ok && !isJson) {
+    throw new Error(
+      `${action} failed (HTTP ${response.status}): the server returned ${contentType || "an unknown content type"}.`
+    );
+  }
+  if (!isJson) {
+    throw new Error(
+      `${action} failed (HTTP ${response.status}): expected JSON but received ${contentType || "an unknown content type"}.`
+    );
+  }
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error(`${action} failed: the server returned invalid JSON.`);
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      result?.message || `${action} failed (HTTP ${response.status}).`
+    );
+  }
+  return result;
+}
+
 function EditItem() {
   const { id } = useParams();
   const navigate = useNavigate();
 
   const [employees, setEmployees] = useState([]);
+  const [companies, setCompanies] = useState([]);
+  const [employeeError, setEmployeeError] = useState("");
   const [item, setItem] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [appTimezone, setAppTimezone] = useState("");
+  const [timezoneError, setTimezoneError] = useState("");
 
   useEffect(() => {
+    let active = true;
+
+    getCalendarSettings()
+      .then(settings => {
+        if (active) setAppTimezone(settings.timezone);
+      })
+      .catch(settingsError => {
+        if (active) {
+          setTimezoneError(settingsError.message || "Unable to load application timezone.");
+        }
+      });
+
     const loadData = async () => {
+      setLoading(true);
+      setError("");
+      setItem(null);
+
       try {
-        const items = JSON.parse(localStorage.getItem("items") || "[]");
+        const [itemResponse, companyResponse] = await Promise.all([
+          apiFetch(`${ITEM_API}/${id}`),
+          apiFetch(COMPANY_API)
+        ]);
+        const [itemData, companyData] = await Promise.all([
+          readApiJson(itemResponse, "Loading item"),
+          readApiJson(companyResponse, "Loading companies")
+        ]);
 
-        const selectedItem = items.find(
-          item => String(item.id) === String(id)
-        );
+        if (!itemData || typeof itemData !== "object" || Array.isArray(itemData)) {
+          throw new Error("The item server returned an invalid item.");
+        }
+        if (!Array.isArray(companyData)) {
+          throw new Error("The company server returned an invalid list.");
+        }
+        if (!Object.hasOwn(itemData, "company_id")) {
+          throw new Error("The item server response is missing company_id.");
+        }
+        if (
+          itemData.company_id !== null &&
+          !companyData.some(
+            company => String(company.id) === String(itemData.company_id)
+          )
+        ) {
+          throw new Error("The item's assigned company could not be loaded.");
+        }
 
-        if (!selectedItem) {
-          setError("Item not found.");
-          setLoading(false);
+        if (!active) {
           return;
         }
+        setItem({
+          ...itemData,
+          issue_date: getDateTimeInputValue(itemData.issue_date),
+          expiry_date: getDateTimeInputValue(itemData.expiry_date)
+        });
+        setCompanies(companyData);
 
-        setItem(selectedItem);
-
-        const response = await fetch(
-          "http://127.0.0.1:5000/api/employees",
-          { credentials: "include" }
-        );
-
-        if (!response.ok) {
-          throw new Error("Unable to load employees.");
+        try {
+          const employeeResponse = await apiFetch(EMPLOYEE_API);
+          const employeeData = await readApiJson(employeeResponse, "Loading employees");
+          if (!Array.isArray(employeeData)) {
+            throw new Error("The employee server returned an invalid list.");
+          }
+          if (!active) {
+            return;
+          }
+          setEmployees(employeeData);
+          setEmployeeError("");
+        } catch (loadError) {
+          if (!active) {
+            return;
+          }
+          setEmployees([]);
+          setEmployeeError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Unable to load employees."
+          );
         }
 
-        const data = await response.json();
-
-        setEmployees(
-          Array.isArray(data) ? data : data.employees || data.data || []
-        );
-
       } catch (err) {
-        setError(err.message);
+        if (active) {
+          setError(err instanceof Error ? err.message : "Unable to load item.");
+        }
       } finally {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+        }
       }
     };
 
     loadData();
+
+    return () => {
+      active = false;
+    };
   }, [id]);
 
   const handleChange = (e) => {
@@ -74,50 +170,68 @@ function EditItem() {
     setError("");
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
+
+    const issueDateTime = normalizeDateTimeInput(item.issue_date);
+    const expiryDateTime = normalizeDateTimeInput(item.expiry_date);
 
     if (
       !item.item_name.trim() ||
       !item.category ||
-      !item.employee_id ||
-      !item.issue_date ||
-      !item.expiry_date
+      !item.company_id ||
+      !issueDateTime ||
+      !expiryDateTime
     ) {
       setError("Please fill in all required fields.");
       return;
     }
 
-    if (item.expiry_date < item.issue_date) {
+    if (!appTimezone) {
+      setError("The configured application timezone is unavailable.");
+      return;
+    }
+
+    if (expiryDateTime < issueDateTime) {
       setError("Expiry date cannot be earlier than issue date.");
       return;
     }
 
-    const selectedEmployee = employees.find(
+    if (item.employee_id && employees.length > 0 && !employees.some(
       emp => String(emp.id) === String(item.employee_id)
-    );
-
-    if (!selectedEmployee) {
+    )) {
       setError("Please select a valid employee.");
       return;
     }
 
-    const items = JSON.parse(localStorage.getItem("items") || "[]");
+    try {
+      setSaving(true);
+      const response = await apiFetch(`${ITEM_API}/${id}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          item_name: item.item_name.trim(),
+          category: item.category,
+          company_id: Number(item.company_id),
+          employee_id: item.employee_id ? Number(item.employee_id) : null,
+          issue_date: issueDateTime,
+          expiry_date: expiryDateTime
+        })
+      });
+      await readApiJson(response, "Updating item");
 
-    const updatedItems = items.map(existing =>
-      String(existing.id) === String(id)
-        ? {
-            ...item,
-            item_name: item.item_name.trim(),
-            employee_name: selectedEmployee.name,
-            employee_email: selectedEmployee.email,
-            employee_phone: selectedEmployee.phone
-          }
-        : existing
-    );
-
-    localStorage.setItem("items", JSON.stringify(updatedItems));
+    } catch (requestError) {
+      console.error("Unable to update item:", requestError);
+      setError(requestError instanceof Error
+        ? requestError.message
+        : "Unable to update item.");
+      return;
+    } finally {
+      setSaving(false);
+    }
 
     alert("Item updated successfully!");
     navigate("/items");
@@ -169,7 +283,9 @@ function EditItem() {
           </div>
         </div>
 
-        {error && <div className="item-error-message">{error}</div>}
+        {(error || timezoneError) && (
+          <div className="item-error-message">{error || timezoneError}</div>
+        )}
 
         <form onSubmit={handleSubmit}>
 
@@ -193,6 +309,23 @@ function EditItem() {
             </div>
 
             <div className="item-input-group">
+              <label>Company <span>*</span></label>
+              <select
+                name="company_id"
+                value={item.company_id ?? ""}
+                onChange={handleChange}
+                required
+              >
+                <option value="">Select Company</option>
+                {companies.map(company => (
+                  <option key={company.id} value={company.id}>
+                    {company.company_name}{company.active ? "" : " (Inactive)"}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="item-input-group">
               <label>Category <span>*</span></label>
               <select
                 name="category"
@@ -210,26 +343,29 @@ function EditItem() {
             </div>
 
             <div className="item-input-group">
-              <label>Assigned Employee <span>*</span></label>
+              <label>Assigned Employee (Optional)</label>
               <select
                 name="employee_id"
-                value={item.employee_id}
+                value={item.employee_id ?? ""}
                 onChange={handleChange}
-                required
               >
-                <option value="">Select Employee</option>
+                <option value="">No employee assigned</option>
                 {employees.map(employee => (
                   <option key={employee.id} value={employee.id}>
                     {employee.name} ({employee.email})
                   </option>
                 ))}
               </select>
+              {employeeError && (
+                <small className="item-field-error">{employeeError}</small>
+              )}
             </div>
 
             <div className="item-input-group">
-              <label>Issue Date <span>*</span></label>
+              <label>Issue Date &amp; Time <span>*</span></label>
               <input
-                type="date"
+                type="datetime-local"
+                step="1"
                 name="issue_date"
                 value={item.issue_date}
                 onChange={handleChange}
@@ -238,9 +374,10 @@ function EditItem() {
             </div>
 
             <div className="item-input-group">
-              <label>Expiry Date <span>*</span></label>
+              <label>Expiry Date &amp; Time <span>*</span></label>
               <input
-                type="date"
+                type="datetime-local"
+                step="1"
                 name="expiry_date"
                 value={item.expiry_date}
                 min={item.issue_date || undefined}
@@ -248,6 +385,9 @@ function EditItem() {
                 required
               />
             </div>
+            <p className="item-form-timezone">
+              Times use the configured application timezone: {appTimezone || "Loading..."}
+            </p>
 
           </div>
 
@@ -261,9 +401,9 @@ function EditItem() {
               Cancel
             </button>
 
-            <button type="submit" className="item-submit-btn">
+            <button type="submit" className="item-submit-btn" disabled={saving || !appTimezone}>
               <Save size={17} />
-              Update Item
+              {saving ? "Updating..." : "Update Item"}
             </button>
 
           </div>

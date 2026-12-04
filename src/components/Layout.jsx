@@ -1,4 +1,5 @@
 
+import { useEffect, useState } from "react";
 import { Outlet, NavLink, useNavigate } from "react-router-dom";
 
 import {
@@ -11,16 +12,52 @@ import {
   UserPlus,
   Clock,
   Settings,
-  LogOut,
-  Zap
+  LogOut
 } from "lucide-react";
 
 import { useAuth } from "../context/AuthContext";
+import {
+  getOrganizationName,
+  SETTINGS_STORAGE_KEY,
+  SETTINGS_UPDATED_EVENT
+} from "../utils/settingsUtils";
 import "../styles/layout.css";
 
 function Layout() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const [organizationName, setOrganizationName] = useState(getOrganizationName);
+  const [logoutError, setLogoutError] = useState("");
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  useEffect(() => {
+    const handleSettingsUpdate = event => {
+      const updatedName = event.detail?.general?.organizationName;
+      setOrganizationName(
+        typeof updatedName === "string" && updatedName.trim()
+          ? updatedName.trim()
+          : getOrganizationName()
+      );
+    };
+
+    const handleStorageUpdate = event => {
+      if (event.key === SETTINGS_STORAGE_KEY) {
+        setOrganizationName(getOrganizationName());
+      }
+    };
+
+    window.addEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdate);
+    window.addEventListener("storage", handleStorageUpdate);
+
+    return () => {
+      window.removeEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdate);
+      window.removeEventListener("storage", handleStorageUpdate);
+    };
+  }, []);
+
+  useEffect(() => {
+    document.title = organizationName;
+  }, [organizationName]);
 
   // Sidebar navigation items
   const menuItems = [
@@ -72,9 +109,18 @@ function Layout() {
   ];
 
   // Logout functionality
-  const handleLogout = () => {
-    logout();
-    navigate("/login");
+  const handleLogout = async () => {
+    setLogoutError("");
+    setIsLoggingOut(true);
+
+    try {
+      await logout();
+      navigate("/login", { replace: true });
+    } catch (error) {
+      setLogoutError(error.message || "Unable to log out. Please try again.");
+    } finally {
+      setIsLoggingOut(false);
+    }
   };
 
   return (
@@ -82,11 +128,6 @@ function Layout() {
 
       {/* HEADER */}
       <header className="top-header">
-
-        <div className="header-left">
-          <Zap size={27} />
-          <span>RMS</span>
-        </div>
 
         <div className="header-title">
           <h1>Reminder Management System</h1>
@@ -106,12 +147,18 @@ function Layout() {
           <button
             className="logout-btn"
             onClick={handleLogout}
+            disabled={isLoggingOut}
           >
             <LogOut size={17} />
-            Logout
+            {isLoggingOut ? "Logging out..." : "Logout"}
           </button>
 
         </div>
+        {logoutError && (
+          <p className="logout-error" role="alert">
+            {logoutError}
+          </p>
+        )}
 
       </header>
 
@@ -151,7 +198,7 @@ function Layout() {
 
           {/* SIDEBAR FOOTER */}
           <div className="sidebar-footer">
-            <p>Reminder Management System</p>
+            <p>{organizationName}</p>
             <small>Admin Dashboard v1.0</small>
           </div>
 

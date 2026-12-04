@@ -1,6 +1,7 @@
 
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { apiFetch } from "../../services/apiClient";
 
 import {
   ArrowLeft,
@@ -11,7 +12,7 @@ import {
 
 import "../../styles/employees.css";
 
-const API_URL = "http://127.0.0.1:5000/api/employees";
+const API_URL = "/api/employees";
 
 function EditEmployee() {
   const navigate = useNavigate();
@@ -32,7 +33,7 @@ function EditEmployee() {
   useEffect(() => {
     const fetchEmployee = async () => {
       try {
-        const response = await fetch(`${API_URL}/${id}`, {
+        const response = await apiFetch(`${API_URL}/${id}`, {
           credentials: "include"
         });
 
@@ -114,7 +115,7 @@ function EditEmployee() {
     try {
       setSaving(true);
 
-      const response = await fetch(`${API_URL}/${id}`, {
+      const response = await apiFetch(`${API_URL}/${id}`, {
         method: "PUT",
 
         headers: {

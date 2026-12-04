@@ -1,6 +1,8 @@
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { apiFetch } from "../../services/apiClient";
+import { getCalendarSettings } from "../../services/calendarService";
 
 import {
   Plus,
@@ -19,9 +21,17 @@ import {
 } from "lucide-react";
 
 import DeleteItem from "./DeleteItem";
+import MarkAsRenewedModal from "./MarkAsRenewedModal";
+import { getItemStatus } from "../../utils/calendarUtils";
+import {
+  formatDisplayDateTime,
+  normalizeDateTimeInput
+} from "../../utils/dateUtils";
 import "../../styles/items.css";
 
-const STORAGE_KEY = "items";
+const ITEM_API = "/api/items";
+const EMPLOYEE_API = "/api/employees";
+const COMPANY_API = "/api/companies/active";
 
 const VALID_CATEGORIES = [
   "Certifications",
@@ -33,77 +43,13 @@ const VALID_CATEGORIES = [
   "Other"
 ];
 
-// Get items from LocalStorage
-function getItems() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
-  } catch {
-    return [];
-  }
+function getStatus(expiryDate, timeZone) {
+  const status = getItemStatus(expiryDate, timeZone);
+  return status === "Expiring Today" ? "Expiring Soon" : status;
 }
 
-// Calculate item status using expiry date
-function getStatus(expiryDate) {
-  if (!expiryDate) return "Unknown";
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  const expiry = new Date(`${expiryDate}T00:00:00`);
-
-  if (Number.isNaN(expiry.getTime())) return "Unknown";
-
-  const days = Math.ceil(
-    (expiry - today) / (1000 * 60 * 60 * 24)
-  );
-
-  if (days < 0) return "Expired";
-  if (days <= 7) return "Expiring Soon";
-  if (days <= 30) return "Upcoming";
-
-  return "Active";
-}
-
-// Format date in US format
-function formatDate(date) {
-  if (!date) return "-";
-
-  return new Date(`${date}T00:00:00`).toLocaleDateString("en-US");
-}
-
-// Normalize CSV dates
-function normalizeDate(date) {
-  if (!date) return null;
-
-  const value = date.trim();
-
-  let normalized;
-
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    normalized = value;
-  } else {
-    const match = value.match(
-      /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/
-    );
-
-    if (!match) return null;
-
-    const [, month, day, year] = match;
-
-    normalized =
-      `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
-  }
-
-  const parsed = new Date(`${normalized}T00:00:00`);
-
-  if (
-    Number.isNaN(parsed.getTime()) ||
-    parsed.toISOString().slice(0, 10) !== normalized
-  ) {
-    return null;
-  }
-
-  return normalized;
+function formatDateTime(value, sourceTimeZone) {
+  return formatDisplayDateTime(value, "-", sourceTimeZone);
 }
 
 // Parse CSV while supporting quoted values and commas
@@ -164,37 +110,190 @@ function Items() {
   const navigate = useNavigate();
 
   const [items, setItems] = useState([]);
+  const [employees, setEmployees] = useState([]);
+  const [companies, setCompanies] = useState([]);
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
+  const [employeeFilter, setEmployeeFilter] = useState("");
+  const [expiryFrom, setExpiryFrom] = useState("");
+  const [expiryTo, setExpiryTo] = useState("");
   const [deleteItem, setDeleteItem] = useState(null);
+  const [renewalItem, setRenewalItem] = useState(null);
+  const [renewalMessage, setRenewalMessage] = useState("");
 
   const [importMessage, setImportMessage] = useState("");
   const [importError, setImportError] = useState("");
   const [isImporting, setIsImporting] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [employeeError, setEmployeeError] = useState("");
+  const [loadingEmployees, setLoadingEmployees] = useState(true);
+  const [companyError, setCompanyError] = useState("");
+  const [loadingCompanies, setLoadingCompanies] = useState(true);
+  const [appTimezone, setAppTimezone] = useState("");
+  const [timezoneError, setTimezoneError] = useState("");
 
-  // Load items
-  const loadItems = () => {
-    setItems(getItems());
-  };
+  const loadItems = useCallback(async () => {
+    try {
+      setLoading(true);
+      const response = await apiFetch(ITEM_API);
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load items.");
+      }
+      if (!Array.isArray(data)) {
+        throw new Error("The item server returned an invalid list.");
+      }
+
+      setError("");
+      setItems(data);
+    } catch (loadError) {
+      console.error("Unable to load items:", loadError);
+      setError(loadError instanceof Error
+        ? loadError.message
+        : "Unable to load items.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    loadItems();
+    let active = true;
+
+    const fetchItems = async () => {
+      try {
+        const response = await apiFetch(ITEM_API);
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Unable to load items.");
+        }
+        if (!Array.isArray(data)) {
+          throw new Error("The item server returned an invalid list.");
+        }
+
+        if (active) {
+          setItems(data);
+          setError("");
+        }
+      } catch (loadError) {
+        console.error("Unable to load items:", loadError);
+        if (active) {
+          setError(loadError instanceof Error
+            ? loadError.message
+            : "Unable to load items.");
+        }
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    };
+
+    const fetchEmployees = async () => {
+      try {
+        const response = await apiFetch(EMPLOYEE_API);
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Unable to load employees.");
+        }
+        if (!Array.isArray(data)) {
+          throw new Error("The employee server returned an invalid list.");
+        }
+
+        if (active) {
+          setEmployees(data);
+          setEmployeeError("");
+        }
+      } catch (loadError) {
+        console.error("Unable to load employees for CSV import:", loadError);
+        if (active) {
+          setEmployeeError(loadError instanceof Error
+            ? loadError.message
+            : "Unable to load employees.");
+        }
+      } finally {
+        if (active) {
+          setLoadingEmployees(false);
+        }
+      }
+    };
+
+    const fetchCompanies = async () => {
+      try {
+        const response = await apiFetch(COMPANY_API);
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Unable to load companies.");
+        }
+        if (!Array.isArray(data)) {
+          throw new Error("The company server returned an invalid list.");
+        }
+
+        if (active) {
+          setCompanies(data);
+          setCompanyError("");
+        }
+      } catch (loadError) {
+        console.error("Unable to load companies for CSV import:", loadError);
+        if (active) {
+          setCompanyError(loadError instanceof Error
+            ? loadError.message
+            : "Unable to load companies.");
+        }
+      } finally {
+        if (active) {
+          setLoadingCompanies(false);
+        }
+      }
+    };
+
+    const fetchSettings = async () => {
+      try {
+        const settings = await getCalendarSettings();
+        if (active) {
+          setAppTimezone(settings.timezone);
+          setTimezoneError("");
+        }
+      } catch (settingsLoadError) {
+        if (active) {
+          setTimezoneError(settingsLoadError.message || "Unable to load application timezone.");
+        }
+      }
+    };
+
+    fetchItems();
+    fetchEmployees();
+    fetchCompanies();
+    fetchSettings();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Calculate statuses dynamically
   const updatedItems = useMemo(() => {
     return items.map(item => ({
       ...item,
-      status: getStatus(item.expiry_date)
+      status: getStatus(item.expiry_date, appTimezone)
     }));
-  }, [items]);
+  }, [items, appTimezone]);
 
   // Search and filter
   const filteredItems = updatedItems.filter(item => {
-    const searchMatch =
-      item.item_id?.toLowerCase().includes(search.toLowerCase()) ||
-      item.item_name?.toLowerCase().includes(search.toLowerCase());
+    const searchValue = search.trim().toLowerCase();
+    const searchMatch = !searchValue || [
+      item.item_id,
+      item.item_name,
+      item.category,
+      item.company_name,
+      item.employee_name,
+      item.employee_email
+    ].some(value => String(value || "").toLowerCase().includes(searchValue));
 
     const categoryMatch =
       categoryFilter === "All" ||
@@ -203,8 +302,24 @@ function Items() {
     const statusMatch =
       statusFilter === "All" ||
       item.status === statusFilter;
+    const employeeValue = employeeFilter.trim().toLowerCase();
+    const employeeMatch = !employeeValue || [
+      item.employee_name,
+      item.employee_email,
+      item.employee_id
+    ].some(value => String(value || "").toLowerCase().includes(employeeValue));
+    const expiryDateKey = String(item.expiry_date || "").slice(0, 10);
+    const expiryFromMatch = !expiryFrom || expiryDateKey >= expiryFrom;
+    const expiryToMatch = !expiryTo || expiryDateKey <= expiryTo;
 
-    return searchMatch && categoryMatch && statusMatch;
+    return (
+      searchMatch &&
+      categoryMatch &&
+      statusMatch &&
+      employeeMatch &&
+      expiryFromMatch &&
+      expiryToMatch
+    );
   });
 
   // Statistics
@@ -226,20 +341,30 @@ function Items() {
     item => item.status === "Expired"
   ).length;
 
-  // Delete item
-  const handleDelete = () => {
+  const handleDelete = async () => {
     if (!deleteItem) return;
 
-    const updated = items.filter(
-      item => item.id !== deleteItem.id
-    );
+    setError("");
+    try {
+      const response = await apiFetch(`${ITEM_API}/${deleteItem.id}`, {
+        method: "DELETE"
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.message || "Unable to delete item.");
+      }
 
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify(updated)
-    );
+      setItems(currentItems => currentItems.filter(
+        item => item.id !== deleteItem.id
+      ));
+    } catch (deleteError) {
+      console.error("Unable to delete item:", deleteError);
+      setError(deleteError instanceof Error
+        ? deleteError.message
+        : "Unable to delete item.");
+      return;
+    }
 
-    setItems(updated);
     setDeleteItem(null);
   };
 
@@ -257,12 +382,19 @@ function Items() {
       event.target.value = "";
       return;
     }
+    if (companyError || companies.length === 0) {
+      setImportError(
+        companyError || "No active companies are available for item import."
+      );
+      event.target.value = "";
+      return;
+    }
 
     setIsImporting(true);
 
     const reader = new FileReader();
 
-    reader.onload = e => {
+    reader.onload = async e => {
       try {
         const csvText = e.target.result;
 
@@ -283,7 +415,7 @@ function Items() {
           "item id",
           "item name",
           "category",
-          "assigned employee",
+          "company",
           "issue date",
           "expiry date"
         ];
@@ -299,21 +431,15 @@ function Items() {
         }
 
         const column = name => headers.indexOf(name);
-
-        const existingItems = getItems();
-
         const existingIds = new Set(
-          existingItems.map(item =>
+          items.map(item =>
             String(item.item_id || "").trim().toLowerCase()
           )
         );
-
         const fileIds = new Set();
-
-        const importedItems = [];
         const errors = [];
+        const validRows = [];
 
-        // Process every CSV record
         rows.slice(1).forEach((row, index) => {
           const line = index + 2;
 
@@ -327,14 +453,17 @@ function Items() {
           const itemId = row[column("item id")]?.trim();
           const itemName = row[column("item name")]?.trim();
           const category = row[column("category")]?.trim();
-          const employeeName =
-            row[column("assigned employee")]?.trim();
+          const companyName = row[column("company")]?.trim();
+          const employeeColumn = column("assigned employee");
+          const employeeName = employeeColumn >= 0
+            ? row[employeeColumn]?.trim()
+            : "";
 
-          const issueDate = normalizeDate(
+          const issueDate = normalizeDateTimeInput(
             row[column("issue date")]
           );
 
-          const expiryDate = normalizeDate(
+          const expiryDate = normalizeDateTimeInput(
             row[column("expiry date")]
           );
 
@@ -343,7 +472,7 @@ function Items() {
             !itemId ||
             !itemName ||
             !category ||
-            !employeeName
+            !companyName
           ) {
             errors.push(
               `Row ${line}: Required fields are missing.`
@@ -392,52 +521,115 @@ function Items() {
             return;
           }
 
+          const companyValue = companyName.toLowerCase();
+          const companyMatches = companies.filter(company =>
+            String(company.company_name || "").trim().toLowerCase() === companyValue ||
+            String(company.id) === companyName
+          );
+          if (companyMatches.length !== 1) {
+            errors.push(
+              `Row ${line}: ${companyMatches.length === 0
+                ? `No company matches "${companyName}".`
+                : `"${companyName}" matches multiple companies.`}`
+            );
+            return;
+          }
+
+          let employeeId = null;
+          if (employeeName) {
+            if (employeeError) {
+              errors.push(
+                `Row ${line}: Employee data could not be loaded: ${employeeError}`
+              );
+              return;
+            }
+            const employeeValue = employeeName.toLowerCase();
+            const employeeMatches = employees.filter(employee =>
+              String(employee.name || "").trim().toLowerCase() === employeeValue ||
+              String(employee.email || "").trim().toLowerCase() === employeeValue ||
+              String(employee.id) === employeeName
+            );
+            if (employeeMatches.length === 0) {
+              errors.push(
+                `Row ${line}: No employee matches "${employeeName}".`
+              );
+              return;
+            }
+            if (employeeMatches.length > 1) {
+              errors.push(
+                `Row ${line}: "${employeeName}" matches multiple employees; use a unique name, email, or employee ID.`
+              );
+              return;
+            }
+            employeeId = employeeMatches[0].id;
+          }
+
           fileIds.add(idKey);
 
-          // Create item object
-          importedItems.push({
-            id: `CSV-${Date.now()}-${index}`,
+          validRows.push({
+            line,
             item_id: itemId,
             item_name: itemName,
             category: matchedCategory,
-            employee_name: employeeName,
+            company_id: companyMatches[0].id,
+            employee_id: employeeId,
             issue_date: issueDate,
-            expiry_date: expiryDate,
-            status: getStatus(expiryDate)
+            expiry_date: expiryDate
           });
         });
 
-        // Save valid records
-        if (importedItems.length > 0) {
-          const updatedItems = [
-            ...existingItems,
-            ...importedItems
-          ];
+        let importedCount = 0;
+        for (const row of validRows) {
+          try {
+            const response = await apiFetch(ITEM_API, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({
+                item_id: row.item_id,
+                item_name: row.item_name,
+                category: row.category,
+                company_id: row.company_id,
+                employee_id: row.employee_id,
+                issue_date: row.issue_date,
+                expiry_date: row.expiry_date
+              })
+            });
+            const result = await response.json();
+            if (!response.ok) {
+              throw new Error(result.message || "Unable to import item.");
+            }
+            importedCount += 1;
+          } catch (importError) {
+            errors.push(`Row ${row.line}: ${
+              importError instanceof Error
+                ? importError.message
+                : "Unable to import item."
+            }`);
+          }
+        }
 
-          localStorage.setItem(
-            STORAGE_KEY,
-            JSON.stringify(updatedItems)
-          );
-
-          setItems(updatedItems);
+        if (importedCount > 0) {
+          await loadItems();
         }
 
         // Display import results
         if (errors.length > 0) {
           setImportError(
-            `${importedItems.length} items imported successfully.\n` +
+            `${importedCount} items imported successfully.\n` +
             `${errors.length} rows skipped.\n\n` +
             errors.slice(0, 10).join("\n")
           );
         } else {
           setImportMessage(
-            `${importedItems.length} items imported successfully!`
+            `${importedCount} items imported successfully!`
           );
         }
 
       } catch (error) {
         setImportError(
-          error.message || "Unable to import CSV file."
+          error instanceof Error ? error.message : "Unable to import CSV file."
         );
       } finally {
         setIsImporting(false);
@@ -485,7 +677,7 @@ function Items() {
             onClick={() =>
               document.getElementById("csvImport").click()
             }
-            disabled={isImporting}
+            disabled={isImporting || loading || loadingCompanies}
           >
             <Upload size={18} />
             {isImporting ? "Importing..." : "Import CSV"}
@@ -515,6 +707,24 @@ function Items() {
         <div className="csv-error-message">
           <AlertTriangle size={18} />
           <pre>{importError}</pre>
+        </div>
+      )}
+      {renewalMessage && (
+        <div className="csv-success-message" role="status">
+          <CheckCircle size={18} />
+          {renewalMessage}
+        </div>
+      )}
+      {error && (
+        <div className="csv-error-message" role="alert">
+          <AlertTriangle size={18} />
+          <pre>{error}</pre>
+        </div>
+      )}
+      {timezoneError && (
+        <div className="csv-error-message" role="alert">
+          <AlertTriangle size={18} />
+          <pre>{timezoneError}</pre>
         </div>
       )}
 
@@ -581,9 +791,39 @@ function Items() {
 
           <input
             type="text"
-            placeholder="Search by item ID or item name..."
+            placeholder="Search item ID, name, category or employee..."
             value={search}
             onChange={e => setSearch(e.target.value)}
+          />
+        </div>
+
+        <div className="items-filter">
+          <input
+            aria-label="Filter by employee"
+            type="search"
+            placeholder="Employee"
+            value={employeeFilter}
+            onChange={e => setEmployeeFilter(e.target.value)}
+          />
+        </div>
+
+        <div className="items-filter">
+          <label htmlFor="expiryFrom">Expiry from</label>
+          <input
+            id="expiryFrom"
+            type="date"
+            value={expiryFrom}
+            onChange={e => setExpiryFrom(e.target.value)}
+          />
+        </div>
+
+        <div className="items-filter">
+          <label htmlFor="expiryTo">Expiry to</label>
+          <input
+            id="expiryTo"
+            type="date"
+            value={expiryTo}
+            onChange={e => setExpiryTo(e.target.value)}
           />
         </div>
 
@@ -625,6 +865,9 @@ function Items() {
             setSearch("");
             setCategoryFilter("All");
             setStatusFilter("All");
+            setEmployeeFilter("");
+            setExpiryFrom("");
+            setExpiryTo("");
           }}
           title="Reset filters"
         >
@@ -660,9 +903,10 @@ function Items() {
                 <th>Item ID</th>
                 <th>Item Name</th>
                 <th>Category</th>
+                <th>Company</th>
                 <th>Assigned Employee</th>
-                <th>Issue Date</th>
-                <th>Expiry Date</th>
+                <th>Issue Date &amp; Time</th>
+                <th>Expiry Date &amp; Time</th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -670,7 +914,13 @@ function Items() {
 
             <tbody>
 
-              {filteredItems.length > 0 ? (
+              {loading ? (
+                <tr>
+                  <td colSpan="9" className="items-empty">
+                    Loading items...
+                  </td>
+                </tr>
+              ) : filteredItems.length > 0 ? (
 
                 filteredItems.map(item => (
 
@@ -686,11 +936,13 @@ function Items() {
 
                     <td>{item.category}</td>
 
+                    <td>{item.company_name || "-"}</td>
+
                     <td>{item.employee_name || "-"}</td>
 
-                    <td>{formatDate(item.issue_date)}</td>
+                    <td>{formatDateTime(item.issue_date, appTimezone)}</td>
 
-                    <td>{formatDate(item.expiry_date)}</td>
+                    <td>{formatDateTime(item.expiry_date, appTimezone)}</td>
 
                     <td>
                       <span
@@ -727,6 +979,14 @@ function Items() {
                           <Pencil size={17} />
                         </button>
 
+                        <button
+                          className="item-renew-btn"
+                          title="Mark as Renewed"
+                          onClick={() => setRenewalItem(item)}
+                        >
+                          <RefreshCw size={17} />
+                        </button>
+
                         {/* Delete */}
                         <button
                           className="item-delete-btn"
@@ -746,7 +1006,7 @@ function Items() {
               ) : (
 
                 <tr>
-                  <td colSpan="8" className="items-empty">
+                  <td colSpan="9" className="items-empty">
                     <Package size={42} />
 
                     <h3>No Items Found</h3>
@@ -773,6 +1033,31 @@ function Items() {
           item={deleteItem}
           onCancel={() => setDeleteItem(null)}
           onConfirm={handleDelete}
+        />
+      )}
+
+      {renewalItem && (
+        <MarkAsRenewedModal
+          item={renewalItem}
+          onCancel={() => setRenewalItem(null)}
+          onConfirmed={(result) => {
+            setItems(currentItems =>
+              currentItems.map(currentItem =>
+                currentItem.id === renewalItem.id
+                  ? {
+                      ...currentItem,
+                      expiry_date: result.new_expiry_date,
+                      renewal_duration_years:
+                        currentItem.renewal_duration_years,
+                    }
+                  : currentItem,
+              ),
+            );
+            setRenewalMessage(
+              `${renewalItem.item_name} renewed successfully. New expiry date: ${formatDisplayDateTime(result.new_expiry_date, "-", appTimezone)}.`,
+            );
+            setRenewalItem(null);
+          }}
         />
       )}
 

@@ -1,0 +1,152 @@
+.dashboard-page {
+  color: #172033;
+  display: grid;
+  gap: 22px;
+  padding: 8px 0 32px;
+}
+
+.dashboard-heading,
+.dashboard-section-heading {
+  align-items: center;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+}
+
+.dashboard-heading p,
+.dashboard-section-heading p {
+  color: #64748b;
+  margin: 0;
+}
+
+.dashboard-section-heading > a,
+.dashboard-table a {
+  color: #2563eb;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.dashboard-section-heading > a:hover,
+.dashboard-table a:hover {
+  text-decoration: underline;
+}
+
+.dashboard-summary-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+}
+
+.dashboard-summary-card,
+.dashboard-content-card {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 2px 10px rgb(15 23 42 / 5%);
+}
+
+.dashboard-summary-card {
+  color: inherit;
+  display: grid;
+  gap: 12px;
+  min-height: 100px;
+  padding: 18px;
+  text-decoration: none;
+}
+
+.dashboard-summary-card:hover {
+  border-color: #93c5fd;
+  transform: translateY(-1px);
+}
+
+.dashboard-summary-card span {
+  color: #64748b;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.dashboard-summary-card strong {
+  font-size: 1.7rem;
+}
+
+.dashboard-section-heading h2 {
+  font-size: 1.05rem;
+  margin: 0 0 8px;
+}
+.dashboard-empty,
+.dashboard-loading {
+  color: #64748b;
+  padding: 22px 4px;
+}
+
+.dashboard-content-card {
+  min-width: 0;
+  padding: 20px;
+}
+
+.dashboard-section-heading {
+  margin-bottom: 14px;
+}
+
+.dashboard-table-scroll {
+  overflow-x: auto;
+}
+
+.dashboard-table {
+  border-collapse: collapse;
+  min-width: 680px;
+  width: 100%;
+}
+
+.dashboard-table th,
+.dashboard-table td {
+  border-bottom: 1px solid #e2e8f0;
+  padding: 11px 10px;
+  text-align: left;
+}
+
+.dashboard-table th {
+  color: #64748b;
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.dashboard-table td {
+  font-size: 0.88rem;
+}
+
+.dashboard-status {
+  background: #eff6ff;
+  border-radius: 999px;
+  color: #1d4ed8;
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 5px 9px;
+  white-space: nowrap;
+}
+
+.dashboard-status-expiring-today,
+.dashboard-status-expiring-soon {
+  background: #fff7ed;
+  color: #c2410c;
+}
+
+.dashboard-notice,
+.dashboard-error {
+  border-radius: 9px;
+  padding: 12px 14px;
+}
+
+.dashboard-notice {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.dashboard-error {
+  background: #fff1f2;
+  border: 1px solid #fecdd3;
+  color: #be123c;
+}
