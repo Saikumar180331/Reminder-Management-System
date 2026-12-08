@@ -8,8 +8,5 @@ export default defineConfig(({ command }) => ({
   server: {
     host: "127.0.0.1"
   },
-  base:
-    command === "build"
-      ? "/Reminder-Management-System/"
-      : "/"
+  base:"/"
 }));

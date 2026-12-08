@@ -82,8 +82,8 @@ def _get_application_row(cursor):
             week_starts_on,
             email_enabled,
             in_app_enabled,
-            browser_enabled,
-            daily_digest,
+            browser_notifications_enabled AS browser_enabled,
+            daily_digest_enabled AS daily_digest,
             reminders_enabled,
             include_expired,
             default_reminder_days
@@ -180,7 +180,14 @@ def update_notification_settings(admin_id, fields):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     try:
-        assignments = ", ".join(f"{field} = %s" for field in fields)
+        database_columns = {
+            "browser_enabled": "browser_notifications_enabled",
+            "daily_digest": "daily_digest_enabled",
+        }
+        assignments = ", ".join(
+            f"{database_columns.get(field, field)} = %s"
+            for field in fields
+        )
         values = [fields[field] for field in fields]
         values.append(admin_id)
         cursor.execute(

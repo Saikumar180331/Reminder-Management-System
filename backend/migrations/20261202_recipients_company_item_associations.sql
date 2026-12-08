@@ -1,5 +1,6 @@
 -- Preserve every existing recipient and channel setting.
 -- Legacy records remain unassigned until an administrator selects a company and item.
+-- Run after 20261202_company_based_reminders.sql.
 ALTER TABLE recipients
     MODIFY COLUMN employee_id INT NULL,
     ADD COLUMN company_id INT NULL,

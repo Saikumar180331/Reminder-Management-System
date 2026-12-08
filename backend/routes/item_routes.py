@@ -266,7 +266,16 @@ def create_item():
             "message": "Items are temporarily unavailable.",
         }), 503
     except Exception as error:
-        return _database_error("add", error)
+        current_app.logger.error(
+            "Item add failed (%s, database code %s): %s.",
+            type(error).__name__,
+            getattr(error, "errno", None),
+            str(error),
+        )
+        return jsonify({
+            "success": False,
+            "message": "Unable to add item data.",
+        }), 500
 
 
 @item_bp.put("/api/items/<int:item_id>")

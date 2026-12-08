@@ -1,3 +1,4 @@
+-- Run after notification_templates exists; the update preserves other channels.
 UPDATE notification_templates
 SET body = 'Dear Team,
 

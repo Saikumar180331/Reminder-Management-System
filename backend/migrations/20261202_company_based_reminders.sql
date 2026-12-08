@@ -2,32 +2,40 @@
 -- Do not populate NULL company_id values automatically; assign them only after
 -- confirming each item's company with an administrator.
 
-ALTER TABLE companies
-    ADD COLUMN slack_channel VARCHAR(100) NULL,
-    ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1;
+-- Run after 20261201_certificate_renewal.sql and before the recipient
+-- association migration. The old schema had no companies table or item
+-- company_id column.
+CREATE TABLE IF NOT EXISTS companies (
+    id INT NOT NULL AUTO_INCREMENT,
+    company_name VARCHAR(255) NOT NULL,
+    slack_channel VARCHAR(100) NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_companies_company_name (company_name)
+) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- Existing employee and recipient relationships remain intact; NULL is allowed
--- only for new company-owned items and reminders that have no employee recipient.
 ALTER TABLE items
-    MODIFY employee_id INT NULL,
-    MODIFY company_id INT NULL;
+    ADD COLUMN company_id INT NULL AFTER category,
+    ADD KEY idx_items_company (company_id),
+    ADD CONSTRAINT fk_items_company
+        FOREIGN KEY (company_id)
+        REFERENCES companies(id)
+        ON DELETE RESTRICT;
 
-ALTER TABLE reminder_log
-    MODIFY employee_id INT NULL,
-    MODIFY recipient_id BIGINT UNSIGNED NULL;
-
+-- A renewed certificate may have no employee assigned.
 ALTER TABLE certificate_renewals
     MODIFY employee_id INT NULL;
 
--- Preserve saved template content and only append the dynamic company placeholder
--- when the existing Slack template does not already contain it.
+-- Preserve saved template content and append the company placeholder only
+-- when the saved Slack template does not already contain it.
 UPDATE notification_templates
 SET body = CONCAT(COALESCE(body, ''), '\n\nCompany: {company_name}')
 WHERE channel = 'slack'
     AND LOCATE('{company_name}', COALESCE(body, '')) = 0;
 
--- After every legacy item has been explicitly assigned, this can be run to make
--- company_id non-null at the schema level. Do not run while the preflight returns
--- any rows.
--- SELECT id, item_id FROM items WHERE company_id IS NULL;
--- ALTER TABLE items MODIFY company_id INT NOT NULL;
+-- Seed the required companies without changing any existing records.
+INSERT IGNORE INTO companies (company_name, slack_channel, is_active)
+VALUES
+    ('NextGen Solutions Corporation', NULL, 1),
+    ('Advanced American Technologies, Inc.', NULL, 1),
+    ('Aspire Technologies', NULL, 1);

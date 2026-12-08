@@ -1,4 +1,5 @@
 -- DATE values are converted to midnight; all other records and constraints remain intact.
+-- Run after 20261201_certificate_renewal.sql.
 ALTER TABLE items
     MODIFY COLUMN issue_date DATETIME(3) NOT NULL,
     MODIFY COLUMN expiry_date DATETIME(3) NOT NULL;
