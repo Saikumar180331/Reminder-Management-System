@@ -55,13 +55,15 @@ function mapSettings(status) {
 export async function getSchedulerState() {
   const [statusResponse, historyResponse] = await Promise.all([
     request("/api/scheduler/status"),
-    getSchedulerHistory({ page: 1, page_size: 1 })
+    getSchedulerHistory({ page: 1, page_size: 1 }).catch(() => ({ records: [] }))
   ]);
   const status = statusResponse.status;
   return {
     settings: mapSettings(status),
     notificationsPaused: status.stop_all_messages,
-    executionHistory: historyResponse.records,
+    executionHistory: Array.isArray(historyResponse.records)
+      ? historyResponse.records
+      : [],
   };
 }
 

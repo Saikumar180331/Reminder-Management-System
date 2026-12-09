@@ -24,7 +24,8 @@ function SchedulerDashboard() {
     upcoming: [],
     dueToday: 0,
     failedJobs: 0,
-    error: ""
+    error: "",
+    upcomingError: ""
   });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -33,33 +34,72 @@ function SchedulerDashboard() {
   const [slackExecution, setSlackExecution] = useState(null);
 
   const refresh = useCallback(async () => {
+    let state;
     try {
-      const state = await getSchedulerState();
-      const today = getDateKeyInTimeZone(new Date(), state.settings.timezone);
-      const [upcomingResult, dueResult, failuresResult] = await Promise.all([
-        getUpcomingReminders({ page: 1, pageSize: 5 }),
-        getUpcomingReminders({
+      state = await getSchedulerState();
+    } catch (requestError) {
+      setDashboard(current => ({
+        ...current,
+        state: null,
+        error: requestError.message || "Unable to load Scheduler status."
+      }));
+      setLoading(false);
+      return;
+    }
+
+    setDashboard(current => ({ ...current, state, error: "" }));
+    setLoading(false);
+
+    try {
+      let dueTodayRequest;
+      try {
+        const today = getDateKeyInTimeZone(new Date(), state.settings.timezone);
+        dueTodayRequest = getUpcomingReminders({
           page: 1,
           pageSize: 1,
           startDate: today,
           endDate: today
-        }),
+        });
+      } catch (requestError) {
+        dueTodayRequest = Promise.reject(requestError);
+      }
+
+      const [upcomingResult, dueResult, failuresResult] = await Promise.allSettled([
+        getUpcomingReminders({ page: 1, pageSize: 5 }),
+        dueTodayRequest,
         getReminderLogs({ status: "failed", page: 1, page_size: 1 })
       ]);
-      setDashboard({
-        state,
-        upcoming: upcomingResult.records,
-        dueToday: dueResult.total,
-        failedJobs: failuresResult.total,
-        error: ""
-      });
-    } catch (requestError) {
+      const upcomingIsValid =
+        upcomingResult.status === "fulfilled" &&
+        Array.isArray(upcomingResult.value.records);
       setDashboard(current => ({
         ...current,
-        error: requestError.message || "Unable to load Scheduler data."
+        upcoming: upcomingIsValid ? upcomingResult.value.records : [],
+        upcomingError: upcomingIsValid
+          ? ""
+          : upcomingResult.status === "rejected"
+            ? upcomingResult.reason?.message || "Unable to load upcoming reminders."
+            : "Unable to load upcoming reminders.",
+        dueToday:
+          dueResult.status === "fulfilled" &&
+          Number.isFinite(dueResult.value.total)
+            ? dueResult.value.total
+            : 0,
+        failedJobs:
+          failuresResult.status === "fulfilled" &&
+          Number.isFinite(failuresResult.value.total)
+            ? failuresResult.value.total
+            : 0
       }));
-    } finally {
-      setLoading(false);
+    } catch {
+      setDashboard(current => ({
+        ...current,
+        state,
+        upcoming: [],
+        dueToday: 0,
+        failedJobs: 0,
+        upcomingError: "Scheduler summary data could not be processed. Safe defaults are shown."
+      }));
     }
   }, []);
 
@@ -214,7 +254,9 @@ function SchedulerDashboard() {
         <Link to="/scheduler/upcoming-reminders">View all</Link>
       </div>
       <div className="scheduler-panel">
-        <UpcomingRemindersTable reminders={dashboard.upcoming} />
+        {dashboard.upcomingError
+          ? <div className="scheduler-alert" role="alert">{dashboard.upcomingError}</div>
+          : <UpcomingRemindersTable reminders={dashboard.upcoming} />}
       </div>
 
     </section>
