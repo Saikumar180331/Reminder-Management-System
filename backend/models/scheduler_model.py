@@ -312,23 +312,26 @@ def get_upcoming_reminders(filters):
             FROM items AS i
             LEFT JOIN employees AS e ON e.id = i.employee_id
             LEFT JOIN recipients AS r ON r.employee_id = e.id
-            LEFT JOIN recipients AS sr
-                ON sr.id = (
-                    SELECT candidate.id
-                    FROM recipients AS candidate
-                    WHERE candidate.company_id = i.company_id
-                        AND candidate.item_record_id = i.id
-                    ORDER BY
-                        CASE
-                            WHEN candidate.status = 'active'
-                                AND candidate.slack_enabled = 1
-                                AND NULLIF(TRIM(candidate.slack_channel), '') IS NOT NULL
-                            THEN 0
-                            ELSE 1
-                        END,
-                        candidate.id
-                    LIMIT 1
-                )
+            LEFT JOIN (
+                SELECT
+                    candidate.*,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY candidate.company_id, candidate.item_record_id
+                        ORDER BY
+                            CASE
+                                WHEN candidate.status = 'active'
+                                    AND candidate.slack_enabled = 1
+                                    AND NULLIF(TRIM(candidate.slack_channel), '') IS NOT NULL
+                                THEN 0
+                                ELSE 1
+                            END,
+                            candidate.id
+                    ) AS recipient_rank
+                FROM recipients AS candidate
+            ) AS sr
+                ON sr.company_id = i.company_id
+                AND sr.item_record_id = i.id
+                AND sr.recipient_rank = 1
             LEFT JOIN companies AS c ON c.id = i.company_id
             CROSS JOIN scheduler_settings AS ss
             CROSS JOIN application_settings AS app
@@ -508,23 +511,26 @@ def _get_due_reminders(cursor, now):
         FROM items AS i
         LEFT JOIN employees AS e ON e.id = i.employee_id
         LEFT JOIN recipients AS r ON r.employee_id = e.id
-        LEFT JOIN recipients AS sr
-            ON sr.id = (
-                SELECT candidate.id
-                FROM recipients AS candidate
-                WHERE candidate.company_id = i.company_id
-                    AND candidate.item_record_id = i.id
-                ORDER BY
-                    CASE
-                        WHEN candidate.status = 'active'
-                            AND candidate.slack_enabled = 1
-                            AND NULLIF(TRIM(candidate.slack_channel), '') IS NOT NULL
-                        THEN 0
-                        ELSE 1
-                    END,
-                    candidate.id
-                LIMIT 1
-            )
+        LEFT JOIN (
+            SELECT
+                candidate.*,
+                ROW_NUMBER() OVER (
+                    PARTITION BY candidate.company_id, candidate.item_record_id
+                    ORDER BY
+                        CASE
+                            WHEN candidate.status = 'active'
+                                AND candidate.slack_enabled = 1
+                                AND NULLIF(TRIM(candidate.slack_channel), '') IS NOT NULL
+                            THEN 0
+                            ELSE 1
+                        END,
+                        candidate.id
+                ) AS recipient_rank
+            FROM recipients AS candidate
+        ) AS sr
+            ON sr.company_id = i.company_id
+            AND sr.item_record_id = i.id
+            AND sr.recipient_rank = 1
         LEFT JOIN employees AS slack_employee ON slack_employee.id = sr.employee_id
         LEFT JOIN companies AS c ON c.id = i.company_id
         WHERE i.expiry_date <= %s
@@ -1080,11 +1086,15 @@ def _get_slack_retry_candidates(cursor):
         JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
         JOIN reminder_log_attempts AS latest
             ON latest.reminder_log_id = rl.id
-            AND latest.attempt_number = (
-                SELECT MAX(previous_attempt.attempt_number)
-                FROM reminder_log_attempts AS previous_attempt
-                WHERE previous_attempt.reminder_log_id = rl.id
-            )
+        JOIN (
+            SELECT
+                reminder_log_id,
+                MAX(attempt_number) AS attempt_number
+            FROM reminder_log_attempts
+            GROUP BY reminder_log_id
+        ) AS latest_attempt
+            ON latest_attempt.reminder_log_id = latest.reminder_log_id
+            AND latest_attempt.attempt_number = latest.attempt_number
         WHERE rl.channel = 'slack'
             AND rl.status = 'retrying'
             AND rl.retry_count < %s
@@ -1316,11 +1326,15 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             AND sr.status = 'running'
         JOIN reminder_log_attempts AS latest
             ON latest.reminder_log_id = rl.id
-            AND latest.attempt_number = (
-                SELECT MAX(previous_attempt.attempt_number)
-                FROM reminder_log_attempts AS previous_attempt
-                WHERE previous_attempt.reminder_log_id = rl.id
-            )
+        JOIN (
+            SELECT
+                reminder_log_id,
+                MAX(attempt_number) AS attempt_number
+            FROM reminder_log_attempts
+            GROUP BY reminder_log_id
+        ) AS latest_attempt
+            ON latest_attempt.reminder_log_id = latest.reminder_log_id
+            AND latest_attempt.attempt_number = latest.attempt_number
         WHERE rl.channel = 'slack'
             AND rl.status = 'pending'
             AND latest.status = 'pending'
