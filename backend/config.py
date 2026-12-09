@@ -68,6 +68,9 @@ def get_mysql_config():
         "database": os.environ["MYSQL_DATABASE"].strip(),
         "user": os.environ["MYSQL_USER"].strip(),
         "password": os.environ["MYSQL_PASSWORD"],
+        "ssl_ca": str(BACKEND_ROOT / "isrgrootx1.pem"),
+        "ssl_verify_cert": True,
+        "ssl_verify_identity": True,
     }
 
 
