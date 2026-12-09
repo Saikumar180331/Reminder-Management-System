@@ -60,7 +60,7 @@ def _date_filter(name):
 
 
 def _error_response(error):
-    current_app.logger.error(
+    current_app.logger.exception(
         "Scheduler request failed (%s).",
         type(error).__name__,
     )
