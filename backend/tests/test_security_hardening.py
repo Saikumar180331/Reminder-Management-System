@@ -14,7 +14,7 @@ TEST_ENV = {
     "MYSQL_DATABASE": "reminder_management_test",
     "MYSQL_USER": "test_user",
     "MYSQL_PASSWORD": "test_password",
-    "CORS_ORIGINS": "http://127.0.0.1:5173",
+    "CORS_ORIGINS": "http://127.0.0.1:5173,http://127.0.0.1:5174",
 }
 os.environ.update(TEST_ENV)
 
@@ -113,8 +113,12 @@ class SecurityHardeningTests(unittest.TestCase):
         self.application.config.update(TESTING=True)
         self.client = self.application.test_client()
 
-    def csrf_token(self, client=None):
-        response = (client or self.client).get("/api/csrf-token")
+    def csrf_token(self, client=None, origin=None):
+        headers = {"Origin": origin} if origin else None
+        response = (client or self.client).get(
+            "/api/csrf-token",
+            headers=headers,
+        )
         self.assertEqual(response.status_code, 200)
         return response.get_json()["csrf_token"]
 
@@ -241,7 +245,8 @@ class SecurityHardeningTests(unittest.TestCase):
         })
 
         with patch.object(auth_routes, "get_db_connection", side_effect=db.connect):
-            login_token = self.csrf_token()
+            origin = "http://127.0.0.1:5174"
+            login_token = self.csrf_token(origin=origin)
             login = self.client.post(
                 "/api/auth/login",
                 json={
@@ -249,9 +254,17 @@ class SecurityHardeningTests(unittest.TestCase):
                     "password": "a-strong-test-password",
                     "remember_me": True,
                 },
-                headers={"X-CSRFToken": login_token},
+                headers={"X-CSRFToken": login_token, "Origin": origin},
             )
             self.assertEqual(login.status_code, 200)
+            self.assertEqual(
+                login.headers["Access-Control-Allow-Origin"],
+                origin,
+            )
+            self.assertEqual(
+                login.headers["Access-Control-Allow-Credentials"],
+                "true",
+            )
             login_cookie = login.headers.get("Set-Cookie", "")
             self.assertIn("HttpOnly", login_cookie)
             self.assertIn("SameSite=Lax", login_cookie)
@@ -447,7 +460,7 @@ class SecurityHardeningTests(unittest.TestCase):
         connection.close.assert_called_once_with()
 
     def test_cors_allows_configured_origin_and_csrf_header(self):
-        origin = "http://127.0.0.1:5173"
+        origin = "http://127.0.0.1:5174"
         response = self.client.get(
             "/api/csrf-token",
             headers={"Origin": origin},
@@ -458,6 +471,20 @@ class SecurityHardeningTests(unittest.TestCase):
         )
         self.assertEqual(
             response.headers["Access-Control-Allow-Credentials"],
+            "true",
+        )
+
+        unauthenticated = self.client.get(
+            "/api/auth/check-session",
+            headers={"Origin": origin},
+        )
+        self.assertEqual(unauthenticated.status_code, 401)
+        self.assertEqual(
+            unauthenticated.headers["Access-Control-Allow-Origin"],
+            origin,
+        )
+        self.assertEqual(
+            unauthenticated.headers["Access-Control-Allow-Credentials"],
             "true",
         )
 
@@ -473,12 +500,20 @@ class SecurityHardeningTests(unittest.TestCase):
         preflight = self.client.options(
             "/api/auth/login",
             headers={
-                "Origin": "http://127.0.0.1:5173",
+                "Origin": origin,
                 "Access-Control-Request-Method": "POST",
                 "Access-Control-Request-Headers": "content-type,x-csrftoken",
             },
         )
         self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(
+            preflight.headers["Access-Control-Allow-Origin"],
+            origin,
+        )
+        self.assertEqual(
+            preflight.headers["Access-Control-Allow-Credentials"],
+            "true",
+        )
         self.assertIn(
             "x-csrftoken",
             preflight.headers["Access-Control-Allow-Headers"].lower(),

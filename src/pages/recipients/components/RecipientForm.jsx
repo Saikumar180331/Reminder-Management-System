@@ -447,6 +447,29 @@ function RecipientForm({
         </div>
       </section>
 
+      <section className="recipient-form-section">
+        <div className="recipient-form-section-heading">
+          <div>
+            <h2>Email Configuration</h2>
+            <p>Email address is optional.</p>
+          </div>
+        </div>
+        <div className="recipient-form-grid recipient-form-grid-two">
+          <div className="recipient-field">
+            <label htmlFor="configurationEmail">Email Address</label>
+            <input
+              autoComplete="email"
+              id="configurationEmail"
+              name="email"
+              placeholder="recipient@gmail.com"
+              type="email"
+              value={form.email}
+              onChange={handleChange}
+            />
+          </div>
+        </div>
+      </section>
+
       <ChannelPreferences
         channels={form.channels}
         onChange={handleChannelChange}
