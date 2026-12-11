@@ -65,6 +65,7 @@ def _fetch_recipient(cursor, recipient_id):
             e.email AS employee_email,
             e.phone AS employee_phone,
             r.company_id,
+            r.email,
             c.company_name,
             r.item_record_id,
             i.item_id,
@@ -105,6 +106,7 @@ def get_all_recipients(filters=None):
                 OR LOWER(CAST(r.employee_id AS CHAR)) LIKE %s
                 OR LOWER(COALESCE(e.name, '')) LIKE %s
                 OR LOWER(COALESCE(e.email, '')) LIKE %s
+                OR LOWER(COALESCE(r.email, '')) LIKE %s
                 OR LOWER(COALESCE(e.phone, '')) LIKE %s
                 OR LOWER(COALESCE(r.slack_user_id, '')) LIKE %s
                 OR LOWER(COALESCE(r.slack_channel, '')) LIKE %s
@@ -113,7 +115,7 @@ def get_all_recipients(filters=None):
             )
             """
         )
-        values.extend([search_value] * 9)
+        values.extend([search_value] * 10)
 
     channel_columns = {
         "email": "r.email_enabled",
@@ -142,6 +144,7 @@ def get_all_recipients(filters=None):
             e.email AS employee_email,
             e.phone AS employee_phone,
             r.company_id,
+            r.email,
             c.company_name,
             r.item_record_id,
             i.item_id,
@@ -254,6 +257,7 @@ def _validate_employee(cursor, employee_id):
 
 def create_recipient(company_id, item_record_id, employee_id, fields, admin_id=None):
     allowed_fields = (
+        "email",
         "email_enabled",
         "sms_enabled",
         "slack_enabled",
@@ -300,6 +304,7 @@ def create_recipient(company_id, item_record_id, employee_id, fields, admin_id=N
                     if field in {
                         "company_id",
                         "item_record_id",
+                        "email",
                         "email_enabled",
                         "sms_enabled",
                         "slack_enabled",

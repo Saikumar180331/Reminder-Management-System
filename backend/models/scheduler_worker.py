@@ -11,6 +11,7 @@ from database import get_db_connection
 from models.scheduler_model import (
     SCHEDULER_POLL_INTERVAL_SECONDS,
     SlackDeliveryDisabledError,
+    run_email_scheduler,
     run_slack_scheduler,
 )
 
@@ -140,9 +141,30 @@ class SchedulerWorker:
                         len(result["skippedReminders"]),
                     )
             except SlackDeliveryDisabledError:
-                return
+                self.app.logger.info(
+                    "Automatic Slack delivery is disabled; continuing with email."
+                )
             except Exception:
                 self.app.logger.exception("Automatic Slack delivery run failed.")
+
+            try:
+                result = run_email_scheduler(
+                    None,
+                    run_type="automatic",
+                    include_new_due=True,
+                    include_retries=True,
+                )
+                if result is not None:
+                    self.app.logger.info(
+                        "Automatic email run completed: %s sent, %s failed, "
+                        "%s retry scheduled, %s skipped.",
+                        result["successfulNotifications"],
+                        result["failedNotifications"],
+                        result["retryScheduled"],
+                        len(result["skippedReminders"]),
+                    )
+            except Exception:
+                self.app.logger.exception("Automatic email delivery run failed.")
 
 
 def start_background_scheduler(app):

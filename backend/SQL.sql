@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS recipients (
     employee_id INT NULL,
     company_id INT NULL,
     item_record_id INT NULL,
+    email VARCHAR(254) NULL,
     email_enabled TINYINT(1) NOT NULL DEFAULT 1,
     sms_enabled TINYINT(1) NOT NULL DEFAULT 1,
     slack_enabled TINYINT(1) NOT NULL DEFAULT 1,
@@ -320,7 +321,7 @@ VALUES
     'email',
     'Email Reminder',
     'Certificate Expiry Reminder',
-    'Hello team,
+    'Dear Team,
 
 Company Name: {{company_name}}
 

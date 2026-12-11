@@ -1,9 +1,19 @@
+import json
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+import mysql.connector
 
 from database import get_db_connection
 from models.activity_log_model import record_activity
 from models.date_time_utils import as_local_datetime
+from models.email_service import (
+    format_email_reminder,
+    get_email_configuration,
+    is_valid_email_address,
+    render_email_template,
+    send_email_message,
+)
 from models.slack_service import (
     format_slack_message_dates,
     get_slack_configuration,
@@ -24,6 +34,13 @@ SLACK_PENDING_STALE_AFTER = timedelta(minutes=2)
 SLACK_PENDING_OUTCOME_UNKNOWN = (
     "Delivery outcome is unknown because the scheduler stopped before recording "
     "Slack's response. The reminder was not retried to avoid a duplicate message."
+)
+EMAIL_MAX_ATTEMPTS = 4
+EMAIL_RETRY_DELAY = timedelta(minutes=5)
+EMAIL_PENDING_STALE_AFTER = timedelta(minutes=2)
+EMAIL_PENDING_OUTCOME_UNKNOWN = (
+    "Delivery outcome is unknown because the scheduler stopped before recording "
+    "the SMTP response. The reminder was not retried to avoid a duplicate email."
 )
 
 class SchedulerDatabaseUnavailableError(Exception):
@@ -250,6 +267,108 @@ def _max_expiry_datetime(now, rules):
     return horizon
 
 
+def _email_ineligibility_reason(item, email_template, app_email_enabled):
+    if (
+        not item.get("email_recipient_id")
+        or item.get("email_recipient_status") != "active"
+    ):
+        return "No active recipient is assigned to this company and item."
+    if not item.get("email_recipient_enabled"):
+        return "Email is disabled for the matched recipient."
+    address = item.get("email_recipient_email")
+    if not isinstance(address, str) or not address.strip():
+        return "The matched recipient has no email address."
+    if not is_valid_email_address(address.strip()):
+        return "The matched recipient email address is invalid."
+    if not app_email_enabled:
+        return "Email reminders are disabled in application settings."
+    if not email_template.get("enabled", False):
+        return "The email notification template is disabled."
+    return None
+
+
+def _attach_email_recipients(cursor, items):
+    pairs = sorted({
+        (item.get("company_id"), item.get("item_record_id"))
+        for item in items
+        if item.get("company_id") is not None
+        and item.get("item_record_id") is not None
+    })
+    recipients_by_pair = {}
+    batch_size = 250
+    for offset in range(0, len(pairs), batch_size):
+        batch = pairs[offset:offset + batch_size]
+        pair_conditions = " OR ".join(
+            "(company_id = %s AND item_record_id = %s)"
+            for _ in batch
+        )
+        values = tuple(value for pair in batch for value in pair)
+        cursor.execute(
+            f"""
+            SELECT
+                id AS email_recipient_id,
+                company_id,
+                item_record_id,
+                email,
+                status AS email_recipient_status,
+                email_enabled AS email_recipient_enabled,
+                employee_id AS email_recipient_employee_id
+            FROM recipients
+            WHERE {pair_conditions}
+            ORDER BY company_id, item_record_id, id
+            """,
+            values,
+        )
+        for recipient in cursor.fetchall() or []:
+            pair = (recipient["company_id"], recipient["item_record_id"])
+            recipients_by_pair.setdefault(pair, []).append(recipient)
+
+    for item in items:
+        candidates = recipients_by_pair.get(
+            (item.get("company_id"), item.get("item_record_id")),
+            [],
+        )
+        if not candidates:
+            item.update({
+                "email_recipient_id": None,
+                "email_recipient_email": None,
+                "email_recipient_status": None,
+                "email_recipient_enabled": False,
+                "email_recipient_employee_id": None,
+            })
+            continue
+
+        def rank(recipient):
+            email = recipient.get("email")
+            valid_email = (
+                isinstance(email, str)
+                and is_valid_email_address(email.strip())
+            )
+            active = recipient["email_recipient_status"] == "active"
+            enabled = bool(recipient["email_recipient_enabled"])
+            eligible = active and enabled and valid_email
+            return (
+                0 if eligible else 1,
+                0 if active else 1,
+                0 if enabled else 1,
+                0 if valid_email else 1,
+                int(recipient["email_recipient_id"]),
+            )
+
+        selected = min(candidates, key=rank)
+        item.update({
+            "email_recipient_id": selected["email_recipient_id"],
+            "email_recipient_email": selected.get("email"),
+            "email_recipient_status": selected["email_recipient_status"],
+            "email_recipient_enabled": bool(
+                selected["email_recipient_enabled"]
+            ),
+            "email_recipient_employee_id": selected.get(
+                "email_recipient_employee_id"
+            ),
+        })
+
+
 def get_upcoming_reminders(filters):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
@@ -275,7 +394,7 @@ def get_upcoming_reminders(filters):
             ORDER BY interval_value DESC
             """
         )
-        rules = cursor.fetchall()
+        rules = cursor.fetchall() or []
         if not rules:
             return {
                 "records": [],
@@ -343,7 +462,8 @@ def get_upcoming_reminders(filters):
             """,
             (now, _max_expiry_datetime(now, rules)),
         )
-        items = cursor.fetchall()
+        items = cursor.fetchall() or []
+        _attach_email_recipients(cursor, items)
 
         cursor.execute(
             """
@@ -405,17 +525,22 @@ def get_upcoming_reminders(filters):
                 ):
                     channels.append("slack")
 
-                if item["recipient_id"] and item["recipient_status"] == "active":
-                    preferences = {
-                        "email": (
-                            bool(item["recipient_email_enabled"])
-                            and bool(item["app_email_enabled"])
-                        ),
-                        "sms": bool(item["sms_enabled"]),
-                    }
-                    for channel in ("email", "sms"):
-                        if preferences[channel] and templates.get(channel, False):
-                            channels.append(channel)
+                if (
+                    _email_ineligibility_reason(
+                        item,
+                        {"enabled": templates.get("email", False)},
+                        item["app_email_enabled"],
+                    )
+                    is None
+                ):
+                    channels.append("email")
+                if (
+                    item["recipient_id"]
+                    and item["recipient_status"] == "active"
+                    and item["sms_enabled"]
+                    and templates.get("sms", False)
+                ):
+                    channels.append("sms")
 
                 if filters.get("channel") and filters["channel"] not in channels:
                     continue
@@ -483,7 +608,7 @@ def _get_due_reminders(cursor, now):
         ORDER BY interval_value DESC
         """
     )
-    rules = cursor.fetchall()
+    rules = cursor.fetchall() or []
     expiry_horizon = _max_expiry_datetime(now, rules)
     cursor.execute(
         """
@@ -538,14 +663,18 @@ def _get_due_reminders(cursor, now):
         """,
         (expiry_horizon,),
     )
-    items = cursor.fetchall()
-    cursor.execute("SELECT channel, enabled, body FROM notification_templates")
+    items = cursor.fetchall() or []
+    _attach_email_recipients(cursor, items)
+    cursor.execute(
+        "SELECT channel, enabled, subject, body FROM notification_templates"
+    )
     templates = {
         row["channel"]: {
             "enabled": bool(row["enabled"]),
             "body": row["body"],
+            "subject": row.get("subject"),
         }
-        for row in cursor.fetchall()
+        for row in cursor.fetchall() or []
     }
 
     due = [
@@ -740,6 +869,112 @@ def _slack_ineligibility_reason(item, slack_template):
     return None
 
 
+def _record_email_processing_status(
+    cursor,
+    *,
+    run_id,
+    item,
+    rule,
+    scheduled_at,
+    timezone_name,
+    cycle_id,
+    status,
+    reason,
+):
+    if status not in {"scheduled", "skipped"}:
+        raise ValueError("Only scheduled or skipped reminder records can be persisted.")
+
+    cursor.execute(
+        """
+        SELECT
+            rl.id,
+            rl.status,
+            (
+                SELECT COUNT(*)
+                FROM reminder_log_attempts AS attempts
+                WHERE attempts.reminder_log_id = rl.id
+            ) AS attempt_count
+        FROM reminder_log AS rl
+        WHERE rl.item_record_id = %s
+            AND rl.reminder_rule_id = %s
+            AND rl.renewal_cycle_id <=> %s
+            AND rl.channel = 'email'
+        FOR UPDATE
+        """,
+        (item["item_record_id"], rule["id"], cycle_id),
+    )
+    existing = cursor.fetchone()
+    if existing is not None:
+        if (
+            existing["status"] in {"scheduled", "skipped"}
+            and not existing["attempt_count"]
+        ):
+            cursor.execute(
+                """
+                UPDATE reminder_log
+                SET scheduler_run_id = COALESCE(%s, scheduler_run_id),
+                    recipient_id = %s,
+                    status = %s,
+                    error_message = %s
+                WHERE id = %s
+                    AND status = %s
+                """,
+                (
+                    run_id,
+                    item.get("email_recipient_id"),
+                    status,
+                    reason,
+                    existing["id"],
+                    existing["status"],
+                ),
+            )
+            return cursor.rowcount == 1
+        return False
+
+    address = item.get("email_recipient_email")
+    recipient_snapshot = (
+        address.strip()
+        if isinstance(address, str) and is_valid_email_address(address.strip())
+        else None
+    )
+    cursor.execute(
+        """
+        INSERT INTO reminder_log (
+            scheduler_run_id,
+            item_record_id,
+            employee_id,
+            recipient_id,
+            reminder_rule_id,
+            channel,
+            renewal_cycle_id,
+            scheduled_date,
+            scheduled_time,
+            timezone_snapshot,
+            status,
+            retry_count,
+            error_message,
+            recipient_snapshot
+        )
+        VALUES (%s, %s, %s, %s, %s, 'email', %s, %s, %s, %s, %s, 0, %s, %s)
+        """,
+        (
+            run_id,
+            item["item_record_id"],
+            item.get("email_recipient_employee_id"),
+            item.get("email_recipient_id"),
+            rule["id"],
+            cycle_id,
+            scheduled_at.date(),
+            scheduled_at.time(),
+            timezone_name,
+            status,
+            reason,
+            recipient_snapshot,
+        ),
+    )
+    return True
+
+
 def _format_reminder_explanations(reminders):
     return "\n".join(
         f"{reminder['itemName']} ({reminder['ruleName']}): {reminder['reason']}"
@@ -826,24 +1061,46 @@ def run_safe_scheduler(admin_id, now=None):
                     item["slack_recipient_id"]
                     and item["slack_recipient_status"] == "active"
                 )
-                if not recipient_active and not slack_recipient_active:
+                email_recipient_active = (
+                    item.get("email_recipient_id")
+                    and item.get("email_recipient_status") == "active"
+                )
+                if (
+                    not recipient_active
+                    and not slack_recipient_active
+                    and not email_recipient_active
+                ):
                     no_recipient += 1
 
                 channels = []
-                if recipient_active:
-                    recipient_channels = {
-                        "email": (
-                            bool(item["recipient_email_enabled"])
-                            and bool(app_settings["email_enabled"])
-                        ),
-                        "sms": bool(item["sms_enabled"]),
-                    }
-                    channels.extend(
-                        channel
-                        for channel in ("email", "sms")
-                        if recipient_channels[channel]
-                        and templates.get(channel, {}).get("enabled", False)
-                    )
+                email_reason = _email_ineligibility_reason(
+                    item,
+                    templates.get("email", {}),
+                    app_settings["email_enabled"],
+                )
+                if email_reason is None:
+                    channels.append("email")
+                if (
+                    recipient_active
+                    and bool(item["sms_enabled"])
+                    and templates.get("sms", {}).get("enabled", False)
+                ):
+                    channels.append("sms")
+
+                if _record_email_processing_status(
+                    cursor,
+                    run_id=run_id,
+                    item=item,
+                    rule=rule,
+                    scheduled_at=scheduled_at,
+                    timezone_name=timezone_name,
+                    cycle_id=item.get("renewal_cycle_id"),
+                    status="scheduled" if email_reason is None else "skipped",
+                    reason=email_reason,
+                ):
+                    processing_records += 1
+                else:
+                    duplicate_skips += 1
 
                 ineligibility_reason = _slack_ineligibility_reason(
                     item,
@@ -903,9 +1160,7 @@ def run_safe_scheduler(admin_id, now=None):
                     no_channel += 1
                     continue
 
-                processing_records += sum(
-                    channel != "slack" for channel in channels
-                )
+                processing_records += channels.count("sms")
         else:
             for item, rule in due:
                 scheduled_at = _scheduled_datetime(
@@ -930,6 +1185,20 @@ def run_safe_scheduler(admin_id, now=None):
                 skipped_reminders.append(
                     _skipped_slack_reminder(item, rule, paused_reason)
                 )
+                if _record_email_processing_status(
+                    cursor,
+                    run_id=run_id,
+                    item=item,
+                    rule=rule,
+                    scheduled_at=scheduled_at,
+                    timezone_name=timezone_name,
+                    cycle_id=item.get("renewal_cycle_id"),
+                    status="skipped",
+                    reason=paused_reason,
+                ):
+                    processing_records += 1
+                else:
+                    duplicate_skips += 1
 
         cursor.execute(
             """
@@ -2178,6 +2447,1090 @@ def run_slack_scheduler(
             "message": (
                 f"Slack run completed: {slack_succeeded} sent, "
                 f"{slack_failed} failed ({retry_scheduled} retry scheduled), "
+                f"{len(skipped_reminders)} skipped."
+            ),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _get_existing_email_reminder_statuses(cursor, due):
+    if not due:
+        return {}
+
+    item_ids = sorted({item["item_record_id"] for item, _ in due})
+    rule_ids = sorted({rule["id"] for _, rule in due})
+    item_placeholders = ", ".join(["%s"] * len(item_ids))
+    rule_placeholders = ", ".join(["%s"] * len(rule_ids))
+    cursor.execute(
+        f"""
+            SELECT
+                rl.id,
+                rl.item_record_id,
+                rl.reminder_rule_id,
+                rl.renewal_cycle_id,
+                rl.status,
+                rl.retry_count,
+                (
+                    SELECT COUNT(*)
+                    FROM reminder_log_attempts AS attempts
+                    WHERE attempts.reminder_log_id = rl.id
+                ) AS attempt_count
+            FROM reminder_log AS rl
+            WHERE rl.channel = 'email'
+                AND rl.item_record_id IN ({item_placeholders})
+                AND rl.reminder_rule_id IN ({rule_placeholders})
+        """,
+        (*item_ids, *rule_ids),
+    )
+    return {
+        (
+            row["item_record_id"],
+            row["reminder_rule_id"],
+            row["renewal_cycle_id"],
+        ): row
+        for row in cursor.fetchall()
+    }
+
+
+def _get_email_retry_candidates(cursor):
+    cursor.execute(
+        """
+        SELECT
+            rl.id AS reminder_log_id,
+            rl.item_record_id,
+            rl.employee_id,
+            rl.recipient_id,
+            rl.reminder_rule_id,
+            rl.renewal_cycle_id,
+            rl.scheduled_date,
+            rl.scheduled_time,
+            rl.timezone_snapshot,
+            rl.retry_count,
+            rl.error_message,
+            rl.recipient_snapshot,
+            rl.message_snapshot,
+            latest.attempted_at,
+            i.renewal_cycle_id AS current_cycle_id,
+            i.item_id,
+            i.item_name,
+            i.company_id,
+            i.expiry_date,
+            c.company_name,
+            rr.name AS rule_name,
+            rr.enabled AS rule_enabled,
+            r.id AS matched_recipient_id,
+            r.email AS current_email,
+            r.status AS recipient_status,
+            r.email_enabled AS recipient_email_enabled
+        FROM reminder_log AS rl
+        JOIN items AS i ON i.id = rl.item_record_id
+        LEFT JOIN recipients AS r
+            ON r.id = rl.recipient_id
+            AND r.company_id = i.company_id
+            AND r.item_record_id = i.id
+        LEFT JOIN companies AS c ON c.id = i.company_id
+        JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = rl.id
+        JOIN (
+            SELECT
+                reminder_log_id,
+                MAX(attempt_number) AS attempt_number
+            FROM reminder_log_attempts
+            GROUP BY reminder_log_id
+        ) AS latest_attempt
+            ON latest_attempt.reminder_log_id = latest.reminder_log_id
+            AND latest_attempt.attempt_number = latest.attempt_number
+        WHERE rl.channel = 'email'
+            AND rl.status = 'retrying'
+            AND rl.retry_count < %s
+            AND latest.status = 'failed'
+            AND NOT EXISTS (
+                SELECT 1
+                FROM reminder_log_attempts AS successful_attempt
+                WHERE successful_attempt.reminder_log_id = rl.id
+                    AND successful_attempt.status IN ('sent', 'delivered')
+            )
+        ORDER BY latest.attempted_at, rl.id
+        FOR UPDATE
+        """,
+        (EMAIL_MAX_ATTEMPTS,),
+    )
+    candidates = cursor.fetchall()
+    for candidate in candidates:
+        candidate["next_retry_at"] = (
+            candidate["attempted_at"] + EMAIL_RETRY_DELAY
+        )
+    return candidates
+
+
+def _reserve_email_reminder(
+    cursor,
+    *,
+    run_id,
+    item,
+    rule,
+    scheduled_at,
+    timezone_name,
+    cycle_id,
+    email_address,
+    message_snapshot,
+    reserved_at,
+):
+    cursor.execute(
+        """
+        SELECT
+            rl.id,
+            rl.status,
+            rl.retry_count,
+            (
+                SELECT COUNT(*)
+                FROM reminder_log_attempts AS attempts
+                WHERE attempts.reminder_log_id = rl.id
+            ) AS attempt_count
+        FROM reminder_log AS rl
+        WHERE rl.item_record_id = %s
+            AND rl.reminder_rule_id = %s
+            AND rl.renewal_cycle_id <=> %s
+            AND rl.channel = 'email'
+        FOR UPDATE
+        """,
+        (item["item_record_id"], rule["id"], cycle_id),
+    )
+    existing = cursor.fetchone()
+    if existing is not None and not (
+        existing["status"] in {"scheduled", "skipped"}
+        and not int(existing["attempt_count"] or 0)
+    ):
+        return None, (
+            "A delivery attempt or reservation already exists for this "
+            "email reminder cycle."
+        )
+
+    if existing is None:
+        try:
+            cursor.execute(
+                """
+                INSERT INTO reminder_log (
+                    scheduler_run_id,
+                    item_record_id,
+                    employee_id,
+                    recipient_id,
+                    reminder_rule_id,
+                    channel,
+                    renewal_cycle_id,
+                    scheduled_date,
+                    scheduled_time,
+                    timezone_snapshot,
+                    status,
+                    retry_count,
+                    error_message,
+                    recipient_snapshot,
+                    message_snapshot
+                )
+                VALUES (%s, %s, %s, %s, %s, 'email', %s, %s, %s, %s,
+                        'pending', 0, NULL, %s, %s)
+                """,
+                (
+                    run_id,
+                    item["item_record_id"],
+                    item.get("email_recipient_employee_id"),
+                    item["email_recipient_id"],
+                    rule["id"],
+                    cycle_id,
+                    scheduled_at.date(),
+                    scheduled_at.time(),
+                    timezone_name,
+                    email_address,
+                    message_snapshot,
+                ),
+            )
+        except mysql.connector.IntegrityError as error:
+            if error.errno == mysql.connector.errorcode.ER_DUP_ENTRY:
+                return None, (
+                    "An email reminder already exists for this reminder cycle."
+                )
+            raise
+        reminder_log_id = cursor.lastrowid
+        attempt_number = 1
+    else:
+        reminder_log_id = existing["id"]
+        attempt_number = int(existing["retry_count"] or 0) + 1
+        cursor.execute(
+            """
+            UPDATE reminder_log
+            SET scheduler_run_id = %s,
+                employee_id = %s,
+                recipient_id = %s,
+                scheduled_date = %s,
+                scheduled_time = %s,
+                timezone_snapshot = %s,
+                status = 'pending',
+                retry_count = %s,
+                error_message = NULL,
+                recipient_snapshot = %s,
+                message_snapshot = %s
+            WHERE id = %s
+                AND status IN ('scheduled', 'skipped')
+            """,
+            (
+                run_id,
+                item["email_recipient_employee_id"],
+                item["email_recipient_id"],
+                scheduled_at.date(),
+                scheduled_at.time(),
+                timezone_name,
+                attempt_number - 1,
+                email_address,
+                message_snapshot,
+                reminder_log_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return None, "The email reminder was reserved by another run."
+
+    cursor.execute(
+        """
+        INSERT INTO reminder_log_attempts (
+            reminder_log_id,
+            attempt_number,
+            attempted_at,
+            status
+        )
+        VALUES (%s, %s, %s, 'pending')
+        """,
+        (reminder_log_id, attempt_number, reserved_at),
+    )
+    return {
+        "reminder_log_id": reminder_log_id,
+        "attempt_number": attempt_number,
+        "reserved_at": reserved_at,
+    }, None
+
+
+def _reserve_email_retry(cursor, candidate, run_id, reserved_at):
+    attempt_number = int(candidate["retry_count"]) + 1
+    cursor.execute(
+        """
+        UPDATE reminder_log
+        SET status = 'pending',
+            scheduler_run_id = %s
+        WHERE id = %s
+            AND status = 'retrying'
+            AND retry_count = %s
+        """,
+        (
+            run_id,
+            candidate["reminder_log_id"],
+            candidate["retry_count"],
+        ),
+    )
+    if cursor.rowcount != 1:
+        return None, "The email retry was reserved by another scheduler run."
+    cursor.execute(
+        """
+        INSERT INTO reminder_log_attempts (
+            reminder_log_id,
+            attempt_number,
+            attempted_at,
+            status
+        )
+        VALUES (%s, %s, %s, 'pending')
+        """,
+        (candidate["reminder_log_id"], attempt_number, reserved_at),
+    )
+    return {
+        "reminder_log_id": candidate["reminder_log_id"],
+        "attempt_number": attempt_number,
+        "reserved_at": reserved_at,
+    }, None
+
+
+def _recover_stale_pending_email_reminders(cursor, now_utc):
+    cursor.execute(
+        """
+        SELECT
+            rl.id AS reminder_log_id,
+            rl.scheduler_run_id,
+            rl.timezone_snapshot,
+            latest.id AS attempt_id,
+            latest.attempt_number,
+            latest.attempted_at,
+            sr.timezone_snapshot AS run_timezone_snapshot
+        FROM reminder_log AS rl
+        JOIN scheduler_runs AS sr
+            ON sr.id = rl.scheduler_run_id
+            AND sr.run_type = 'automatic'
+            AND sr.status = 'running'
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = rl.id
+        JOIN (
+            SELECT
+                reminder_log_id,
+                MAX(attempt_number) AS attempt_number
+            FROM reminder_log_attempts
+            GROUP BY reminder_log_id
+        ) AS latest_attempt
+            ON latest_attempt.reminder_log_id = latest.reminder_log_id
+            AND latest_attempt.attempt_number = latest.attempt_number
+        WHERE rl.channel = 'email'
+            AND rl.status = 'pending'
+            AND latest.status = 'pending'
+        ORDER BY latest.attempted_at, rl.id
+        FOR UPDATE
+        """
+    )
+    stale_reminders = cursor.fetchall()
+    recovered_by_run = {}
+
+    for reminder in stale_reminders:
+        reserved_at_utc = _attempt_time_utc(
+            reminder["attempted_at"],
+            reminder["timezone_snapshot"],
+        )
+        if now_utc - reserved_at_utc < EMAIL_PENDING_STALE_AFTER:
+            continue
+
+        cursor.execute(
+            """
+            UPDATE reminder_log_attempts
+            SET status = 'failed',
+                error_message = %s
+            WHERE id = %s
+                AND status = 'pending'
+            """,
+            (EMAIL_PENDING_OUTCOME_UNKNOWN, reminder["attempt_id"]),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("The stale email attempt was not reconciled.")
+        cursor.execute(
+            """
+            UPDATE reminder_log
+            SET status = 'failed',
+                retry_count = GREATEST(retry_count, %s),
+                error_message = %s
+            WHERE id = %s
+                AND status = 'pending'
+            """,
+            (
+                reminder["attempt_number"],
+                EMAIL_PENDING_OUTCOME_UNKNOWN,
+                reminder["reminder_log_id"],
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("The stale email reminder was not reconciled.")
+
+        run_recovery = recovered_by_run.setdefault(
+            reminder["scheduler_run_id"],
+            {
+                "count": 0,
+                "timezone_snapshot": reminder["run_timezone_snapshot"],
+            },
+        )
+        run_recovery["count"] += 1
+
+    for scheduler_run_id, recovery in recovered_by_run.items():
+        completed_at = now_utc.astimezone(
+            ZoneInfo(recovery["timezone_snapshot"])
+        ).replace(tzinfo=None)
+        cursor.execute(
+            """
+            UPDATE scheduler_runs
+            SET completed_at = %s,
+                status = 'failed',
+                notifications_processed = notifications_processed + %s,
+                failed = failed + %s,
+                error_message = COALESCE(error_message, %s)
+            WHERE id = %s
+                AND run_type = 'automatic'
+                AND status = 'running'
+            """,
+            (
+                completed_at,
+                recovery["count"],
+                recovery["count"],
+                EMAIL_PENDING_OUTCOME_UNKNOWN,
+                scheduler_run_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError(
+                "The abandoned email scheduler run was not reconciled."
+            )
+    return sum(recovery["count"] for recovery in recovered_by_run.values())
+
+
+def _email_error_details(error):
+    code = str((error or {}).get("code") or "email_delivery_failed")
+    details = {
+        "network_error": "Unable to reach the SMTP server.",
+        "timeout": "The SMTP request timed out.",
+        "smtp_temporary_rejection": "SMTP temporarily rejected the email.",
+        "smtp_rejected": "SMTP permanently rejected the email.",
+        "smtp_authentication_failed": "SMTP authentication failed.",
+        "configuration_error": "Email delivery configuration is invalid.",
+        "recipient_email_missing": "Recipient email is missing.",
+        "recipient_email_invalid": "Recipient email is invalid.",
+        "recipient_inactive": "The email recipient is inactive.",
+        "recipient_email_disabled": "Email is disabled for the recipient.",
+        "email_disabled": "Email delivery is disabled.",
+        "invalid_message": "The email message is invalid.",
+        "smtp_error": "SMTP email delivery failed.",
+    }
+    return details.get(code, "Email delivery failed."), code
+
+
+def _is_retryable_email_error(error):
+    code = _email_error_details(error)[1].lower()
+    return code in {
+        "network_error",
+        "timeout",
+        "smtp_temporary_rejection",
+    }
+
+
+def _record_email_attempt(
+    cursor,
+    *,
+    admin_id,
+    run_id,
+    reservation,
+    delivery,
+    attempted_at,
+    completed_at,
+):
+    item = reservation["item"]
+    rule = reservation["rule"]
+    attempt_number = reservation["attempt_number"]
+    success = bool(delivery.get("success"))
+    error_message, error_code = (
+        (None, None)
+        if success
+        else _email_error_details(delivery.get("error"))
+    )
+    retryable = (
+        not success
+        and attempt_number < EMAIL_MAX_ATTEMPTS
+        and _is_retryable_email_error(delivery.get("error"))
+    )
+    status = "sent" if success else "retrying" if retryable else "failed"
+
+    cursor.execute(
+        """
+        UPDATE reminder_log_attempts
+        SET attempted_at = %s,
+            status = %s,
+            error_message = %s,
+            provider_message_id = %s
+        WHERE reminder_log_id = %s
+            AND attempt_number = %s
+            AND status = 'pending'
+        """,
+        (
+            attempted_at,
+            "sent" if success else "failed",
+            error_message,
+            delivery.get("provider_message_id") if success else None,
+            reservation["reminder_log_id"],
+            attempt_number,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("The pending email attempt was not updated.")
+    cursor.execute(
+        """
+        UPDATE reminder_log
+        SET status = %s,
+            sent_at = %s,
+            delivered_at = NULL,
+            retry_count = %s,
+            error_message = %s,
+            recipient_snapshot = %s,
+            message_snapshot = %s
+        WHERE id = %s
+            AND status = 'pending'
+        """,
+        (
+            status,
+            completed_at if success else None,
+            attempt_number,
+            error_message,
+            reservation["email_address"],
+            reservation["message_snapshot"],
+            reservation["reminder_log_id"],
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("The pending email reminder was not updated.")
+
+    attempt_status = "sent" if success else "failed"
+    record_activity(
+        cursor,
+        admin_id,
+        "Notifications",
+        "Email Reminder Attempt",
+        (
+            f"Email reminder attempt {attempt_number} for {item['item_name']} "
+            f"was {attempt_status}."
+        ),
+        entity_type="reminder",
+        entity_id=reservation["reminder_log_id"],
+        employee_id=item.get("email_recipient_employee_id"),
+        item_record_id=item["item_record_id"],
+        scheduler_run_id=run_id,
+        details={
+            "channel": "email",
+            "attempt_number": attempt_number,
+            "delivery_result": attempt_status,
+            "failure_reason": error_message,
+            "provider_message_id": delivery.get("provider_message_id"),
+            "renewal_cycle_id": item.get("renewal_cycle_id"),
+            "item_name": item["item_name"],
+            "reminder_rule": rule["name"],
+            "error_code": error_code,
+        },
+    )
+    return status, error_message, retryable
+
+
+def _mark_email_retry_failed(cursor, candidate, reason):
+    cursor.execute(
+        """
+        UPDATE reminder_log
+        SET status = 'failed',
+            error_message = %s
+        WHERE id = %s
+            AND status = 'retrying'
+        """,
+        (reason, candidate["reminder_log_id"]),
+    )
+    return cursor.rowcount == 1
+
+
+def _email_message_snapshot(subject, text_body, html_body):
+    return json.dumps(
+        {
+            "subject": subject,
+            "text_body": text_body,
+            "html_body": html_body,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _decode_email_message_snapshot(value):
+    try:
+        snapshot = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(snapshot, dict) or not all(
+        isinstance(snapshot.get(field), str)
+        for field in ("subject", "text_body")
+    ):
+        return None
+    if snapshot.get("html_body") is not None and not isinstance(
+        snapshot["html_body"],
+        str,
+    ):
+        return None
+    return snapshot
+
+
+def run_email_scheduler(
+    admin_id=None,
+    now=None,
+    *,
+    run_type="automatic",
+    include_new_due=True,
+    include_retries=True,
+):
+    if run_type not in {"manual", "automatic"}:
+        raise ValueError("run_type must be 'manual' or 'automatic'.")
+    email_configuration = get_email_configuration()
+    if not email_configuration.enabled:
+        return None
+
+    connection = _get_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT enabled, stop_all_messages
+            FROM scheduler_settings
+            WHERE id = 1
+            FOR UPDATE
+            """
+        )
+        settings = cursor.fetchone()
+        if settings is None:
+            raise SchedulerRecordNotFoundError
+        cursor.execute(
+            """
+            SELECT timezone, reminders_enabled, email_enabled
+            FROM application_settings
+            WHERE id = 1
+            """
+        )
+        app_settings = cursor.fetchone()
+        if app_settings is None:
+            raise SchedulerRecordNotFoundError
+
+        timezone_name = app_settings["timezone"]
+        zone = ZoneInfo(timezone_name)
+        current = now or datetime.now(zone)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=zone)
+        local_now = current.astimezone(zone)
+        local_now_naive = local_now.replace(tzinfo=None)
+        now_utc = local_now.astimezone(timezone.utc)
+        items, _, templates, due = _get_due_reminders(cursor, local_now_naive)
+        email_template = templates.get("email", {})
+        paused_reason = None
+        if settings["stop_all_messages"]:
+            paused_reason = "Stop All Messages is enabled."
+        elif not app_settings["reminders_enabled"]:
+            paused_reason = "Reminders are disabled in application settings."
+        existing_cycles = {}
+        missed_due = []
+        if run_type == "automatic":
+            if not settings["enabled"] or paused_reason:
+                connection.rollback()
+                return None
+            existing_cycles = _get_existing_email_reminder_statuses(cursor, due)
+            due, missed_due = _partition_automatic_due_reminders(
+                due,
+                local_now_naive,
+                existing_cycles,
+            )
+            if not include_new_due:
+                due = []
+
+        recovered_pending = (
+            _recover_stale_pending_email_reminders(cursor, now_utc)
+            if run_type == "automatic"
+            else 0
+        )
+        retry_candidates = (
+            _get_email_retry_candidates(cursor)
+            if include_retries
+            else []
+        )
+        due_retries = [
+            candidate
+            for candidate in retry_candidates
+            if (
+                candidate["current_cycle_id"] != candidate["renewal_cycle_id"]
+                or _is_retry_due(candidate, now_utc)
+            )
+        ]
+        ineligible_due = [
+            (item, rule, reason)
+            for item, rule in due
+            if (
+                reason := _email_ineligibility_reason(
+                    item,
+                    email_template,
+                    app_settings["email_enabled"],
+                )
+            )
+        ]
+        skip_candidates = [
+            (item, rule, MISSED_AUTOMATIC_REMINDER_REASON)
+            for item, rule in missed_due
+        ] + (
+            [(item, rule, paused_reason) for item, rule in due]
+            if paused_reason
+            else ineligible_due
+        )
+
+        if run_type == "automatic" and not due and not due_retries and not recovered_pending:
+            needs_skip_records = any(
+                (
+                    existing_cycles.get((
+                        item["item_record_id"],
+                        rule["id"],
+                        item.get("renewal_cycle_id"),
+                    )) is None
+                    or existing_cycles[(
+                        item["item_record_id"],
+                        rule["id"],
+                        item.get("renewal_cycle_id"),
+                    )].get("status") != "skipped"
+                )
+                for item, rule, _ in skip_candidates
+            )
+            if not needs_skip_records:
+                connection.rollback()
+                return None
+
+        cursor.execute(
+            """
+            INSERT INTO scheduler_runs (
+                run_type, started_at, timezone_snapshot, status,
+                triggered_by_admin_id, items_checked, reminders_found
+            )
+            VALUES (%s, %s, %s, 'running', %s, %s, %s)
+            """,
+            (
+                run_type,
+                local_now_naive,
+                timezone_name,
+                admin_id,
+                len(items),
+                len(due) + len(missed_due) + len(due_retries),
+            ),
+        )
+        run_id = cursor.lastrowid
+
+        eligible_reminders = 0
+        duplicate_skips = 0
+        email_succeeded = 0
+        email_failed = recovered_pending
+        retry_scheduled = 0
+        skipped_reminders = []
+        reservations = []
+
+        for item, rule, reason in skip_candidates:
+            scheduled_at = _scheduled_datetime(
+                item["expiry_date"],
+                rule["interval_unit"],
+                rule["interval_value"],
+            )
+            if _record_email_processing_status(
+                cursor,
+                run_id=run_id,
+                item=item,
+                rule=rule,
+                scheduled_at=scheduled_at,
+                timezone_name=timezone_name,
+                cycle_id=item.get("renewal_cycle_id"),
+                status="skipped",
+                reason=reason,
+            ):
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": reason,
+                })
+            else:
+                duplicate_skips += 1
+
+        for item, rule in due:
+            if paused_reason:
+                continue
+            reason = _email_ineligibility_reason(
+                item,
+                email_template,
+                app_settings["email_enabled"],
+            )
+            if reason:
+                continue
+
+            subject_template = email_template.get("subject")
+            subject_template = (
+                subject_template.strip()
+                if isinstance(subject_template, str)
+                else ""
+            )
+            if not subject_template:
+                subject_template = "Expiry reminder"
+            subject = render_email_template(
+                subject_template,
+                item,
+                subject=subject_template,
+                reminder_name=rule["name"],
+            )
+            text_body, html_body = format_email_reminder(
+                item,
+                subject,
+                template_body=email_template.get("body"),
+                reminder_name=rule["name"],
+            )
+            message_snapshot = _email_message_snapshot(
+                subject,
+                text_body,
+                html_body,
+            )
+            scheduled_at = _scheduled_datetime(
+                item["expiry_date"],
+                rule["interval_unit"],
+                rule["interval_value"],
+            )
+            email_address = item["email_recipient_email"].strip()
+            eligible_reminders += 1
+            reservation, skip_reason = _reserve_email_reminder(
+                cursor,
+                run_id=run_id,
+                item=item,
+                rule=rule,
+                scheduled_at=scheduled_at,
+                timezone_name=timezone_name,
+                cycle_id=item.get("renewal_cycle_id"),
+                email_address=email_address,
+                message_snapshot=message_snapshot,
+                reserved_at=local_now_naive,
+            )
+            if skip_reason:
+                duplicate_skips += 1
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": skip_reason,
+                })
+                continue
+            reservations.append({
+                **reservation,
+                "scheduled_at": scheduled_at,
+                "item": item,
+                "rule": rule,
+                "email_address": email_address,
+                "message_snapshot": message_snapshot,
+                "message": {
+                    "subject": subject,
+                    "text_body": text_body,
+                    "html_body": html_body,
+                },
+                "timezone_name": timezone_name,
+            })
+
+        for candidate in due_retries:
+            if paused_reason:
+                skipped_reminders.append({
+                    "itemId": candidate["item_record_id"],
+                    "itemName": candidate["item_name"],
+                    "ruleName": candidate["rule_name"],
+                    "reason": paused_reason,
+                })
+                continue
+            item = {
+                "item_record_id": candidate["item_record_id"],
+                "item_id": candidate["item_id"],
+                "item_name": candidate["item_name"],
+                "company_id": candidate["company_id"],
+                "company_name": candidate["company_name"],
+                "expiry_date": candidate["expiry_date"],
+                "renewal_cycle_id": candidate["renewal_cycle_id"],
+                "email_recipient_id": candidate["matched_recipient_id"],
+                "email_recipient_email": candidate["current_email"],
+                "email_recipient_status": candidate["recipient_status"],
+                "email_recipient_enabled": candidate["recipient_email_enabled"],
+                "email_recipient_employee_id": candidate["employee_id"],
+            }
+            rule = {
+                "id": candidate["reminder_rule_id"],
+                "name": candidate["rule_name"],
+            }
+            if candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
+                reason = "Retry cancelled because the item renewal cycle changed."
+            elif not candidate["rule_enabled"]:
+                reason = "The email reminder rule is disabled."
+            else:
+                reason = _email_ineligibility_reason(
+                    item,
+                    email_template,
+                    app_settings["email_enabled"],
+                )
+            original_email = candidate.get("recipient_snapshot")
+            current_email = candidate.get("current_email")
+            if reason is None and (
+                not isinstance(original_email, str)
+                or not isinstance(current_email, str)
+                or original_email.strip() != current_email.strip()
+                or not is_valid_email_address(original_email.strip())
+            ):
+                reason = (
+                    "Retry cancelled because the original recipient email "
+                    "is no longer available."
+                )
+            message = _decode_email_message_snapshot(
+                candidate.get("message_snapshot")
+            )
+            if reason is None and message is None:
+                reason = "Retry cancelled because the message snapshot is invalid."
+            if reason:
+                if _mark_email_retry_failed(cursor, candidate, reason):
+                    email_failed += 1
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": reason,
+                })
+                continue
+
+            eligible_reminders += 1
+            reserved_at = now_utc.astimezone(
+                ZoneInfo(candidate["timezone_snapshot"])
+            ).replace(tzinfo=None)
+            retry_reservation, skip_reason = _reserve_email_retry(
+                cursor,
+                candidate,
+                run_id,
+                reserved_at,
+            )
+            if skip_reason:
+                duplicate_skips += 1
+                continue
+            reservations.append({
+                **retry_reservation,
+                "scheduled_at": datetime.combine(
+                    candidate["scheduled_date"],
+                    _as_time(candidate["scheduled_time"]),
+                ),
+                "item": item,
+                "rule": rule,
+                "email_address": original_email.strip(),
+                "message_snapshot": candidate["message_snapshot"],
+                "message": message,
+                "timezone_name": candidate["timezone_snapshot"],
+            })
+
+        connection.commit()
+
+        for reservation in reservations:
+            started_at_utc = (
+                now_utc if now is not None else datetime.now(timezone.utc)
+            )
+            attempted_at = started_at_utc.astimezone(
+                ZoneInfo(reservation["timezone_name"])
+            ).replace(tzinfo=None)
+            delivery = send_email_message(
+                {
+                    "email": reservation["email_address"],
+                    "status": "active",
+                    "email_enabled": True,
+                },
+                reservation["message"]["subject"],
+                reservation["message"]["text_body"],
+                reservation["message"].get("html_body"),
+            )
+            completed_at_utc = (
+                now_utc if now is not None else datetime.now(timezone.utc)
+            )
+            completed_at = completed_at_utc.astimezone(
+                ZoneInfo(reservation["timezone_name"])
+            ).replace(tzinfo=None)
+            status, _, retry_was_scheduled = _record_email_attempt(
+                cursor,
+                admin_id=admin_id,
+                run_id=run_id,
+                reservation=reservation,
+                delivery=delivery,
+                attempted_at=attempted_at,
+                completed_at=completed_at,
+            )
+            if status == "sent":
+                email_succeeded += 1
+            else:
+                email_failed += 1
+                if retry_was_scheduled:
+                    retry_scheduled += 1
+            connection.commit()
+
+        if paused_reason:
+            run_status = "paused"
+        elif email_failed:
+            run_status = "completed_with_failures"
+        else:
+            run_status = "completed"
+        if run_type == "manual" or due or missed_due or due_retries or recovered_pending:
+            cursor.execute(
+                """
+                UPDATE scheduler_settings
+                SET last_execution_at = %s
+                WHERE id = 1
+                """,
+                (local_now_naive,),
+            )
+        cursor.execute(
+            """
+            UPDATE scheduler_runs
+            SET completed_at = %s,
+                status = %s,
+                items_checked = %s,
+                reminders_found = %s,
+                notifications_processed = %s,
+                succeeded = %s,
+                failed = %s,
+                duplicate_skips = %s,
+                error_message = NULL
+            WHERE id = %s
+            """,
+            (
+                local_now_naive,
+                run_status,
+                len(items),
+                len(due) + len(missed_due) + len(due_retries),
+                len(reservations) + recovered_pending,
+                email_succeeded,
+                email_failed,
+                duplicate_skips,
+                run_id,
+            ),
+        )
+        record_activity(
+            cursor,
+            admin_id,
+            "Scheduler",
+            "Email Reminder Delivery Run",
+            (
+                f"Email delivery run checked {len(items)} items and found "
+                f"{len(due) + len(missed_due) + len(due_retries)} due reminders: "
+                f"{email_succeeded} sent, {email_failed} failed, "
+                f"{len(skipped_reminders)} skipped."
+            ),
+            entity_type="scheduler_run",
+            entity_id=run_id,
+            scheduler_run_id=run_id,
+            details={
+                "delivery_channel": "email",
+                "items_checked": len(items),
+                "reminders_found": len(due) + len(missed_due) + len(due_retries),
+                "eligible_reminders": eligible_reminders,
+                "sent": email_succeeded,
+                "failed": email_failed,
+                "recovered_pending": recovered_pending,
+                "retry_scheduled": retry_scheduled,
+                "skipped": len(skipped_reminders),
+                "duplicate_skips": duplicate_skips,
+            },
+        )
+        connection.commit()
+
+        return {
+            "id": str(run_id),
+            "executionType": (
+                "Automatic Email Delivery"
+                if run_type == "automatic"
+                else "Manual Email Delivery"
+            ),
+            "executedAt": local_now.isoformat(),
+            "timezone": timezone_name,
+            "totalItemsChecked": len(items),
+            "remindersFound": len(due) + len(missed_due) + len(due_retries),
+            "eligibleReminders": eligible_reminders,
+            "notificationsProcessed": len(reservations) + recovered_pending,
+            "successfulNotifications": email_succeeded,
+            "failedNotifications": email_failed,
+            "recoveredPending": recovered_pending,
+            "retryScheduled": retry_scheduled,
+            "skippedDuplicates": duplicate_skips,
+            "skippedReminders": skipped_reminders,
+            "executionStatus": run_status.replace("_", " ").title(),
+            "notificationsPaused": bool(paused_reason),
+            "deliveryEnabled": True,
+            "message": (
+                f"Email run completed: {email_succeeded} sent, "
+                f"{email_failed} failed ({retry_scheduled} retry scheduled), "
                 f"{len(skipped_reminders)} skipped."
             ),
         }

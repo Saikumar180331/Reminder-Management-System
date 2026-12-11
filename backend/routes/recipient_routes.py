@@ -1,3 +1,6 @@
+from email.errors import HeaderParseError
+from email.headerregistry import Address
+
 from flask import Blueprint, current_app, jsonify, request, session
 
 from models.recipient_model import (
@@ -21,6 +24,7 @@ from routes.auth import admin_required
 recipient_bp = Blueprint("recipient", __name__)
 BOOLEAN_FIELDS = ("email_enabled", "sms_enabled", "slack_enabled")
 TEXT_FIELDS = {
+    "email": 254,
     "slack_user_id": 100,
     "slack_channel": 100,
 }
@@ -85,8 +89,20 @@ def _parse_text_fields(payload, fields):
             value = None
         if value is not None and len(value) > max_length:
             raise ValueError(f"{field} must be {max_length} characters or fewer.")
+        if field == "email" and value is not None:
+            try:
+                parsed_address = Address(addr_spec=value)
+            except (HeaderParseError, ValueError):
+                raise ValueError("email must be a valid email address.") from None
+            if parsed_address.addr_spec != value:
+                raise ValueError("email must be a valid email address.")
         parsed[field] = value
     return parsed
+
+
+def _validate_email_channel(email_enabled, email):
+    if email_enabled and not email:
+        raise ValueError("email is required when the email channel is enabled.")
 
 
 def _parse_status(payload, fields):
@@ -116,6 +132,10 @@ def _validate_create_payload(payload):
     values.update(_parse_boolean_fields(payload, fields))
     values.update(_parse_text_fields(payload, fields))
     values.update(_parse_status(payload, fields))
+    _validate_email_channel(
+        values.get("email_enabled", True),
+        values.get("email"),
+    )
     values["company_id"] = _parse_id(payload["company_id"], "company_id")
     values["item_record_id"] = _parse_id(
         payload["item_record_id"],
@@ -292,6 +312,17 @@ def get_recipient(recipient_id):
 def edit_recipient(recipient_id):
     try:
         fields = _validate_update_payload(request.get_json(silent=True))
+        if {"email", "email_enabled"} & fields.keys():
+            existing_recipient = get_recipient_by_id(recipient_id)
+            if existing_recipient is None:
+                return jsonify({
+                    "success": False,
+                    "message": "Recipient not found.",
+                }), 404
+            _validate_email_channel(
+                fields.get("email_enabled", existing_recipient["email_enabled"]),
+                fields.get("email", existing_recipient.get("email")),
+            )
         recipient = update_recipient(
             recipient_id,
             fields,

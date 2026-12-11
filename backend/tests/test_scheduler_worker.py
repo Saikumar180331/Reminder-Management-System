@@ -136,19 +136,32 @@ class SchedulerWorkerTests(unittest.TestCase):
 
     def test_disabled_slack_still_records_due_processing_without_delivery(self):
         worker = scheduler_worker.SchedulerWorker(self.app)
-        with patch.object(
-            scheduler_worker,
-            "run_slack_scheduler",
-            return_value={
-                "successfulNotifications": 0,
-                "failedNotifications": 0,
-                "retryScheduled": 0,
-                "skippedReminders": [],
-            },
-        ) as run_slack:
+        with (
+            patch.object(
+                scheduler_worker,
+                "run_slack_scheduler",
+                return_value=None,
+            ) as run_slack,
+            patch.object(
+                scheduler_worker,
+                "run_email_scheduler",
+                return_value={
+                    "successfulNotifications": 0,
+                    "failedNotifications": 0,
+                    "retryScheduled": 0,
+                    "skippedReminders": [],
+                },
+            ) as run_email,
+        ):
             worker._run_due_reminders()
 
         run_slack.assert_called_once_with(
+            None,
+            run_type="automatic",
+            include_new_due=True,
+            include_retries=True,
+        )
+        run_email.assert_called_once_with(
             None,
             run_type="automatic",
             include_new_due=True,
@@ -171,11 +184,70 @@ class SchedulerWorkerTests(unittest.TestCase):
             self.assertIsNone(admin_id)
             return expected
 
-        with patch.object(
-            scheduler_worker,
-            "run_slack_scheduler",
-            side_effect=run_without_request,
-        ) as run_slack:
+        with (
+            patch.object(
+                scheduler_worker,
+                "run_slack_scheduler",
+                side_effect=run_without_request,
+            ) as run_slack,
+            patch.object(
+                scheduler_worker,
+                "run_email_scheduler",
+                side_effect=run_without_request,
+            ) as run_email,
+        ):
+            worker._run_due_reminders()
+
+        expected_args = (
+            None,
+        )
+        expected_kwargs = {
+            "run_type": "automatic",
+            "include_new_due": True,
+            "include_retries": True,
+        }
+        run_slack.assert_called_once_with(*expected_args, **expected_kwargs)
+        run_email.assert_called_once_with(*expected_args, **expected_kwargs)
+
+    def test_slack_failure_does_not_prevent_email_scheduler(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+
+        with (
+            patch.object(
+                scheduler_worker,
+                "run_slack_scheduler",
+                side_effect=RuntimeError("Slack failed"),
+            ),
+            patch.object(
+                scheduler_worker,
+                "run_email_scheduler",
+                return_value=None,
+            ) as run_email,
+        ):
+            worker._run_due_reminders()
+
+        run_email.assert_called_once_with(
+            None,
+            run_type="automatic",
+            include_new_due=True,
+            include_retries=True,
+        )
+
+    def test_email_failure_does_not_prevent_slack_scheduler(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+
+        with (
+            patch.object(
+                scheduler_worker,
+                "run_slack_scheduler",
+                return_value=None,
+            ) as run_slack,
+            patch.object(
+                scheduler_worker,
+                "run_email_scheduler",
+                side_effect=RuntimeError("Email failed"),
+            ),
+        ):
             worker._run_due_reminders()
 
         run_slack.assert_called_once_with(

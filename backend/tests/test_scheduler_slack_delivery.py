@@ -127,8 +127,15 @@ class FakeCursor:
             )[1].split(")", 1)[0].count("%s")
             item_ids = set(params[:item_id_count])
             rule_ids = set(params[item_id_count:])
-            rows = [self.existing] if self.existing else []
-            rows += self.records_created
+            channel = "email" if "rl.channel = 'email'" in sql else "slack"
+            rows = [self.existing] if (
+                self.existing
+                and self.existing.get("channel", "slack") == channel
+            ) else []
+            rows += [
+                row for row in self.records_created
+                if row.get("channel") == channel
+            ]
             self.result = [
                 {
                     "id": row.get("id"),
@@ -151,7 +158,13 @@ class FakeCursor:
             and "from reminder_log as rl" in sql
             and "rl.item_record_id = %s" in sql
         ):
-            record = self._find_matching_record(params[0], params[1], params[2])
+            channel = "email" if "rl.channel = 'email'" in sql else "slack"
+            record = self._find_matching_record(
+                params[0],
+                params[1],
+                params[2],
+                channel=channel,
+            )
             if record is None:
                 self.result = None
             else:
@@ -225,7 +238,10 @@ class FakeCursor:
             and "status = 'pending'" in sql
             and "status = 'retrying'" in sql
         ):
-            record = self._find_record(params[2])
+            record_id = params[1] if "recipient_snapshot = %s" not in sql else params[2]
+            record = self._find_record(record_id)
+            if "recipient_snapshot = %s" in sql:
+                record["recipient_snapshot"] = params[1]
             record.update({"status": "pending", "scheduler_run_id": params[0]})
         elif (
             "update reminder_log" in sql
@@ -258,15 +274,26 @@ class FakeCursor:
         elif "update reminder_log" in sql and "set status = %s" in sql:
             if "sent_at = %s" in sql:
                 record = self._find_record(params[-1])
-                record.update({
-                    "status": params[0],
-                    "sent_at": params[1],
-                    "delivered_at": params[2],
-                    "retry_count": params[3],
-                    "error_message": params[4],
-                    "recipient_snapshot": params[5],
-                    "message_snapshot": params[6],
-                })
+                if record.get("channel") == "email":
+                    record.update({
+                        "status": params[0],
+                        "sent_at": params[1],
+                        "delivered_at": None,
+                        "retry_count": params[2],
+                        "error_message": params[3],
+                        "recipient_snapshot": params[4],
+                        "message_snapshot": params[5],
+                    })
+                else:
+                    record.update({
+                        "status": params[0],
+                        "sent_at": params[1],
+                        "delivered_at": params[2],
+                        "retry_count": params[3],
+                        "error_message": params[4],
+                        "recipient_snapshot": params[5],
+                        "message_snapshot": params[6],
+                    })
             elif "error_message = %s" in sql and "where id = %s" in sql:
                 record = self._find_record(params[-1])
                 record.update({
@@ -276,6 +303,7 @@ class FakeCursor:
                 })
         elif "insert into reminder_log (" in sql:
             self.lastrowid = 101 + len(self.records_created)
+            channel = "email" if "'email'" in sql else "slack"
             if "'pending', 0, null" in sql:
                 record = {
                     "id": self.lastrowid,
@@ -284,7 +312,7 @@ class FakeCursor:
                     "employee_id": params[2],
                     "recipient_id": params[3],
                     "reminder_rule_id": params[4],
-                    "channel": "slack",
+                    "channel": channel,
                     "renewal_cycle_id": params[5],
                     "scheduled_date": params[6],
                     "scheduled_time": params[7],
@@ -303,7 +331,7 @@ class FakeCursor:
                     "employee_id": params[2],
                     "recipient_id": params[3],
                     "reminder_rule_id": params[4],
-                    "channel": "slack",
+                    "channel": channel,
                     "renewal_cycle_id": params[5],
                     "scheduled_date": params[6],
                     "scheduled_time": params[7],
@@ -395,13 +423,14 @@ class FakeCursor:
                 return record
         raise AssertionError(f"Unknown reminder record {reminder_id}")
 
-    def _find_matching_record(self, item_id, rule_id, cycle_id):
+    def _find_matching_record(self, item_id, rule_id, cycle_id, channel="slack"):
         rows = ([self.existing] if self.existing else []) + self.records_created
         return next((
             row for row in rows
             if row.get("item_record_id", 11) == item_id
             and row.get("reminder_rule_id", 3) == rule_id
             and row.get("renewal_cycle_id") == cycle_id
+            and row.get("channel", "slack") == channel
         ), None)
 
     def fetchone(self):
@@ -1368,8 +1397,8 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["records"][0]["channels"], ["slack"])
         self.assertEqual(result["records"][0]["timezone"], "America/New_York")
-        self.assertIn("candidate.company_id = i.company_id", fake_cursor.item_query)
-        self.assertIn("candidate.item_record_id = i.id", fake_cursor.item_query)
+        self.assertIn("sr.company_id = i.company_id", fake_cursor.item_query)
+        self.assertIn("sr.item_record_id = i.id", fake_cursor.item_query)
         self.assertNotIn("c.slack_channel", fake_cursor.item_query)
 
     def test_due_and_retry_queries_match_the_company_item_recipient(self):
@@ -1379,8 +1408,8 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             date(2026, 12, 1),
         )
         due_query = due_cursor.queries[1]
-        self.assertIn("candidate.company_id = i.company_id", due_query)
-        self.assertIn("candidate.item_record_id = i.id", due_query)
+        self.assertIn("sr.company_id = i.company_id", due_query)
+        self.assertIn("sr.item_record_id = i.id", due_query)
         self.assertIn("sr.slack_channel", due_query)
 
         retry_cursor = QuerySequenceCursor([[]])
@@ -1425,8 +1454,12 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                         ),
                     )
 
-        self.assertEqual(result["notificationsProcessed"], 1)
-        self.assertEqual(fake_cursor.records_created[0]["status"], "scheduled")
+        self.assertEqual(result["notificationsProcessed"], 2)
+        slack_record = next(
+            row for row in fake_cursor.records_created
+            if row["channel"] == "slack"
+        )
+        self.assertEqual(slack_record["status"], "scheduled")
         send.assert_not_called()
 
     def test_processing_status_writer_rejects_unsupported_status(self):
@@ -1483,11 +1516,15 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                         ),
                     )
 
-        self.assertEqual(result["notificationsProcessed"], 1)
+        self.assertEqual(result["notificationsProcessed"], 2)
         self.assertNotIn("skippedRecords", result)
         self.assertIn("No active recipient", result["skippedReminders"][0]["reason"])
         self.assertIn("No active recipient", result["message"])
-        self.assertEqual(fake_cursor.records_created[0]["status"], "skipped")
+        slack_record = next(
+            row for row in fake_cursor.records_created
+            if row["channel"] == "slack"
+        )
+        self.assertEqual(slack_record["status"], "skipped")
         send.assert_not_called()
 
     def test_safe_processing_returns_paused_reminder_explanations(self):
@@ -1518,7 +1555,16 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertTrue(result["notificationsPaused"])
         self.assertIn("Stop All Messages", result["skippedReminders"][0]["reason"])
         self.assertIn("Stop All Messages", result["message"])
-        self.assertEqual(fake_cursor.records_created[0]["status"], "skipped")
+        slack_record = next(
+            row for row in fake_cursor.records_created
+            if row["channel"] == "slack"
+        )
+        self.assertEqual(slack_record["status"], "skipped")
+        email_record = next(
+            row for row in fake_cursor.records_created
+            if row["channel"] == "email"
+        )
+        self.assertEqual(email_record["status"], "skipped")
 
     def test_safe_processing_returns_duplicate_reminder_explanation(self):
         items, rules, templates, due = due_reminders()
@@ -1559,7 +1605,10 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             result["skippedReminders"][0]["reason"],
         )
         self.assertIn("already exists", result["message"])
-        self.assertEqual(fake_cursor.records_created, [])
+        self.assertEqual(
+            [row["channel"] for row in fake_cursor.records_created],
+            ["email"],
+        )
 
     def test_disabled_template_is_persisted_as_skipped(self):
         result, cursor, send = self.run_scheduler(
