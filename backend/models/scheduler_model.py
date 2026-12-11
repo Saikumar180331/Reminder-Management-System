@@ -42,7 +42,8 @@ EMAIL_RETRY_DELAY = timedelta(minutes=5)
 EMAIL_PENDING_STALE_AFTER = timedelta(minutes=2)
 EMAIL_PENDING_OUTCOME_UNKNOWN = (
     "Delivery outcome is unknown because the scheduler stopped before recording "
-    "the SMTP response. The reminder was not retried to avoid a duplicate email."
+    "the email provider response. The reminder was not retried to avoid a "
+    "duplicate email."
 )
 
 class SchedulerDatabaseUnavailableError(Exception):
@@ -3001,11 +3002,17 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
 def _email_error_details(error):
     code = str((error or {}).get("code") or "email_delivery_failed")
     details = {
-        "network_error": "Unable to reach the SMTP server.",
-        "timeout": "The SMTP request timed out.",
-        "smtp_temporary_rejection": "SMTP temporarily rejected the email.",
-        "smtp_rejected": "SMTP permanently rejected the email.",
-        "smtp_authentication_failed": "SMTP authentication failed.",
+        "network_error": "Unable to reach the Brevo email API.",
+        "timeout": "The Brevo email API request timed out.",
+        "rate_limited": "Brevo rate limit exceeded.",
+        "provider_unavailable": (
+            "Brevo email service is temporarily unavailable."
+        ),
+        "provider_bad_request": "Brevo rejected the email request.",
+        "provider_authentication_failed": (
+            "Brevo API authentication or permission failed."
+        ),
+        "provider_error": "Brevo email API rejected the request.",
         "configuration_error": "Email delivery configuration is invalid.",
         "recipient_email_missing": "Recipient email is missing.",
         "recipient_email_invalid": "Recipient email is invalid.",
@@ -3013,7 +3020,6 @@ def _email_error_details(error):
         "recipient_email_disabled": "Email is disabled for the recipient.",
         "email_disabled": "Email delivery is disabled.",
         "invalid_message": "The email message is invalid.",
-        "smtp_error": "SMTP email delivery failed.",
     }
     return details.get(code, "Email delivery failed."), code
 
@@ -3023,7 +3029,8 @@ def _is_retryable_email_error(error):
     return code in {
         "network_error",
         "timeout",
-        "smtp_temporary_rejection",
+        "rate_limited",
+        "provider_unavailable",
     }
 
 

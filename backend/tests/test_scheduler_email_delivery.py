@@ -238,7 +238,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 return_value=send_result or {
                     "success": True,
                     "error": None,
-                    "provider_message_id": "smtp-message-id",
+                    "provider_message_id": "brevo-message-id",
                     "channel": "email",
                 },
             ) as send,
@@ -278,7 +278,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 ) or {
                     "success": True,
                     "error": None,
-                    "provider_message_id": "smtp-message-id",
+                    "provider_message_id": "brevo-message-id",
                     "channel": "email",
                 },
             ) as send,
@@ -300,7 +300,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.attempt_records[0]["status"], "sent")
         self.assertEqual(
             cursor.attempt_records[0]["provider_message_id"],
-            "smtp-message-id",
+            "brevo-message-id",
         )
         send.assert_called_once()
 
@@ -896,6 +896,34 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.records_created[0]["status"], "retrying")
         self.assertEqual(cursor.attempt_records[0]["status"], "failed")
         send.assert_called_once()
+
+    def test_brevo_rate_limit_and_server_errors_are_scheduled_for_retry(self):
+        for error_code in ("rate_limited", "provider_unavailable"):
+            with self.subTest(error_code=error_code):
+                result, cursor, _connection, send = self.run_email_scheduler(
+                    send_result={
+                        "success": False,
+                        "error": {
+                            "code": error_code,
+                            "detail": "Provider error detail is ignored.",
+                        },
+                        "provider_message_id": None,
+                        "channel": "email",
+                    },
+                )
+
+                self.assertEqual(result["retryScheduled"], 1)
+                self.assertEqual(cursor.records_created[0]["status"], "retrying")
+                self.assertEqual(cursor.attempt_records[0]["status"], "failed")
+                self.assertEqual(
+                    cursor.attempt_records[0]["error_message"],
+                    (
+                        "Brevo rate limit exceeded."
+                        if error_code == "rate_limited"
+                        else "Brevo email service is temporarily unavailable."
+                    ),
+                )
+                send.assert_called_once()
 
     def test_changed_renewal_cycle_cancels_retry_without_delivery(self):
         existing = {
