@@ -34,7 +34,8 @@ function mapRecipient(recipient) {
       : String(recipient.item_record_id),
     itemId: recipient.item_id || "",
     itemName: recipient.item_name || "",
-    email: recipient.employee_email || "",
+    email: recipient.email || "",
+    employeeEmail: recipient.employee_email || "",
     mobileNumber: recipient.employee_phone || "",
     channels: {
       email: Boolean(recipient.email_enabled),
@@ -52,7 +53,7 @@ function mapRecipient(recipient) {
 }
 
 function toRecipientPayload(values) {
-  return {
+  const payload = {
     email_enabled: Boolean(values.channels?.email),
     sms_enabled: Boolean(values.channels?.sms),
     slack_enabled: Boolean(values.channels?.slack),
@@ -60,6 +61,14 @@ function toRecipientPayload(values) {
     slack_channel: values.slackChannel?.trim() || null,
     status: String(values.status || "Active").toLowerCase()
   };
+
+  if (Object.prototype.hasOwnProperty.call(values, "email")) {
+    payload.email = typeof values.email === "string"
+      ? values.email.trim() || null
+      : null;
+  }
+
+  return payload;
 }
 
 export async function getRecipients(filters = {}) {

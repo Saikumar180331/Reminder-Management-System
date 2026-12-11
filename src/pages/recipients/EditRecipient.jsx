@@ -96,7 +96,7 @@ function EditRecipient() {
       {
         id: recipient.employeeId,
         name: recipient.employeeName,
-        email: recipient.email,
+        email: recipient.employeeEmail,
         phone: recipient.mobileNumber
       }
     ]

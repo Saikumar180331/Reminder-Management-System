@@ -82,7 +82,7 @@ function RecipientDetails() {
   const employee = {
     id: recipient.employeeId,
     name: recipient.employeeName,
-    email: recipient.email,
+    email: recipient.employeeEmail,
     phone: recipient.mobileNumber
   };
   const status = resolveRecipientStatus(recipient, employee);

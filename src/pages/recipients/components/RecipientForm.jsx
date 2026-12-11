@@ -16,6 +16,7 @@ function createInitialForm(recipient, employees) {
       employeeName: "",
       recipientName: "",
       email: "",
+      employeeEmail: "",
       mobileNumber: "",
       slackUserId: "",
       slackChannel: "",
@@ -35,6 +36,7 @@ function createInitialForm(recipient, employees) {
     employeeName: recipient.employeeName || "",
     recipientName: recipient.employeeName || "",
     email: recipient.email || "",
+    employeeEmail: recipient.employeeEmail || employee?.email || "",
     mobileNumber: recipient.mobileNumber || "",
     slackUserId: recipient.slackUserId || "",
     slackChannel: recipient.slackChannel || "",
@@ -157,7 +159,7 @@ function RecipientForm({
         employeeId: "",
         employeeName: "",
         recipientName: "",
-        email: "",
+        employeeEmail: "",
         mobileNumber: ""
       }));
       setErrors(previous => ({ ...previous, employeeId: "" }));
@@ -169,7 +171,7 @@ function RecipientForm({
       employeeId: String(employee.id),
       employeeName: employee.name || "",
       recipientName: employee.name || "",
-      email: employee.email || "",
+      employeeEmail: employee.email || "",
       mobileNumber: employee.phone || employee.mobileNumber || "",
       status: isEmployeeInactive(employee) ? "Inactive" : previous.status
     }));
@@ -376,10 +378,10 @@ function RecipientForm({
             <input
               autoComplete="email"
               id="recipientEmail"
-              name="email"
+              name="employeeEmail"
               placeholder="name@example.com"
               type="email"
-              value={form.email}
+              value={form.employeeEmail}
               readOnly
             />
           </div>

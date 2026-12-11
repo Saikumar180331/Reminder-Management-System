@@ -382,6 +382,68 @@ class RecipientRouteTests(unittest.TestCase):
         self.assertIn("email is required", response.get_json()["message"])
         update.assert_not_called()
 
+    def test_update_accepts_email_while_enabling_email_channel(self):
+        self.authenticate()
+        token = self.csrf_token()
+
+        with (
+            patch.object(
+                recipient_routes,
+                "get_recipient_by_id",
+                return_value={"id": "1", "email_enabled": False, "email": None},
+            ),
+            patch.object(
+                recipient_routes,
+                "update_recipient",
+                return_value={
+                    "id": "1",
+                    "email_enabled": True,
+                    "email": "new@example.com",
+                },
+            ) as update,
+        ):
+            response = self.client.put(
+                "/api/recipients/1",
+                json={
+                    "email": " new@example.com ",
+                    "email_enabled": True,
+                },
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        update.assert_called_once_with(
+            1,
+            {"email": "new@example.com", "email_enabled": True},
+            admin_id=1,
+        )
+
+    def test_slack_only_update_does_not_require_or_read_recipient_email(self):
+        self.authenticate()
+        token = self.csrf_token()
+
+        with (
+            patch.object(recipient_routes, "get_recipient_by_id") as get_recipient,
+            patch.object(
+                recipient_routes,
+                "update_recipient",
+                return_value={"id": "1", "employee_id": None},
+            ) as update,
+        ):
+            response = self.client.put(
+                "/api/recipients/1",
+                json={"slack_channel": "#alerts"},
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        get_recipient.assert_not_called()
+        update.assert_called_once_with(
+            1,
+            {"slack_channel": "#alerts"},
+            admin_id=1,
+        )
+
     def test_update_normalizes_email_when_email_channel_is_already_enabled(self):
         self.authenticate()
         token = self.csrf_token()
@@ -610,6 +672,39 @@ class RecipientModelTests(unittest.TestCase):
             record_activity.call_args.kwargs["details"]["changed_fields"],
             ["email"],
         )
+
+    def test_partial_update_preserves_recipient_email_with_null_employee(self):
+        existing = self.recipient_row(email="recipient@example.com")
+        existing["employee_id"] = None
+        existing["employee_email"] = "employee@example.com"
+        updated = dict(existing, slack_channel="#alerts")
+        cursor = Mock()
+        cursor.fetchone.side_effect = [existing, updated]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+
+        with (
+            patch.object(
+                recipient_model,
+                "_get_connection",
+                return_value=connection,
+            ),
+            patch.object(recipient_model, "record_activity"),
+        ):
+            recipient = recipient_model.update_recipient(
+                1,
+                {"slack_channel": "#alerts"},
+            )
+
+        update_call = next(
+            call for call in cursor.execute.call_args_list
+            if "UPDATE recipients SET" in call.args[0]
+        )
+        self.assertIn("UPDATE recipients SET slack_channel = %s", update_call.args[0])
+        self.assertEqual(update_call.args[1], ("#alerts", 1))
+        self.assertIsNone(recipient["employee_id"])
+        self.assertEqual(recipient["email"], "recipient@example.com")
+        self.assertEqual(recipient["employee_email"], "employee@example.com")
 
 
 if __name__ == "__main__":
