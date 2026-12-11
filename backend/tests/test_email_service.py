@@ -242,10 +242,16 @@ class EmailServiceTests(unittest.TestCase):
     def test_smtp_connection_timeout_returns_network_error(self):
         self.configure_email()
 
-        with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            side_effect=TimeoutError("connection timed out"),
+        with (
+            patch.object(
+                email_service.smtplib,
+                "SMTP",
+                side_effect=TimeoutError(
+                    "connection timed out for sender@example.com, "
+                    "recipient@example.com: test-app-password; Text body",
+                ),
+            ),
+            self.assertLogs("models.email_service", level="WARNING") as logs,
         ):
             result = email_service.send_email_message(
                 self.recipient(),
@@ -253,8 +259,21 @@ class EmailServiceTests(unittest.TestCase):
                 "Text body",
             )
 
-        self.assertEqual(result["error"]["code"], "network_error")
+        self.assertEqual(
+            result["error"],
+            {
+                "code": "network_error",
+                "detail": "Unable to reach the SMTP server.",
+            },
+        )
         self.assertNotIn("connection timed out", repr(result))
+        logged = "\n".join(logs.output)
+        self.assertIn("TimeoutError", logged)
+        self.assertIn("Connection timed out.", logged)
+        self.assertNotIn("sender@example.com", logged)
+        self.assertNotIn("recipient@example.com", logged)
+        self.assertNotIn("test-app-password", logged)
+        self.assertNotIn("Text body", logged)
 
     def test_smtp_rejection_returns_safe_error(self):
         self.configure_email()

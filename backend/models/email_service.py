@@ -283,6 +283,18 @@ def _build_message(sender, recipient, subject, text_body, html_body):
     return message
 
 
+def _sanitized_network_error_message(error):
+    if isinstance(error, TimeoutError):
+        return "Connection timed out."
+    if isinstance(error, smtplib.SMTPServerDisconnected):
+        return "SMTP server disconnected."
+    if isinstance(error, smtplib.SMTPConnectError):
+        return "SMTP connection failed."
+    if isinstance(error, OSError):
+        return "Operating-system network operation failed."
+    return "SMTP network operation failed."
+
+
 def send_email_message(recipient, subject, text_body, html_body=None):
     try:
         config = get_email_configuration()
@@ -388,8 +400,12 @@ def send_email_message(recipient, subject, text_body, html_body=None):
         OSError,
         smtplib.SMTPConnectError,
         smtplib.SMTPServerDisconnected,
-    ):
-        logger.warning("SMTP email delivery encountered a network failure.")
+    ) as error:
+        logger.warning(
+            "SMTP network failure (%s): %s",
+            type(error).__name__,
+            _sanitized_network_error_message(error),
+        )
         return _failure(
             "network_error",
             "Unable to reach the SMTP server.",
