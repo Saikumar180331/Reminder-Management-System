@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
@@ -31,6 +32,17 @@ class CommitRecordingConnection(FakeConnection):
         self.commits += 1
 
 
+class ConcurrentEmailReservationCursor(EmailFakeCursor):
+    def execute(self, query, params=()):
+        super().execute(query, params)
+        sql = " ".join(query.lower().split())
+        if (
+            sql.startswith("update reminder_log set scheduler_run_id")
+            and "status in ('scheduled', 'skipped')" in sql
+        ):
+            self.rowcount = 0
+
+
 class RecipientSelectionCursor:
     def __init__(self, rows):
         self.rows = rows
@@ -45,8 +57,113 @@ class RecipientSelectionCursor:
         return self.rows
 
 
+class UpcomingEmailPreviewCursor:
+    def __init__(self, *, app_email_enabled="1"):
+        zone = ZoneInfo("America/New_York")
+        now = datetime.now(zone).replace(tzinfo=None)
+        self.item = {
+            "item_record_id": 11,
+            "item_id": "CERT-11",
+            "item_name": "Certificate",
+            "category": "Certificate",
+            "company_id": 3,
+            "company_name": "Example Company",
+            "employee_id": None,
+            "expiry_date": scheduler_model._add_months(now, 5),
+            "employee_name": None,
+            "employee_email": None,
+            "recipient_id": None,
+            "recipient_status": None,
+            "recipient_email_enabled": None,
+            "sms_enabled": None,
+            "slack_recipient_id": None,
+            "slack_recipient_status": None,
+            "slack_recipient_enabled": None,
+            "slack_channel": None,
+            "stop_all_messages": 0,
+            "app_email_enabled": app_email_enabled,
+            "reminders_enabled": 1,
+        }
+        self.rules = [
+            {
+                "rule_code": "6_MONTHS",
+                "name": "6 Months Before",
+                "interval_unit": "months",
+                "interval_value": 6,
+                "enabled": 1,
+            },
+            {
+                "rule_code": "14_DAYS",
+                "name": "14 Days Before",
+                "interval_unit": "days",
+                "interval_value": 14,
+                "enabled": 1,
+            },
+        ]
+        self.result = None
+
+    def execute(self, query, params=()):
+        sql = " ".join(query.lower().split())
+        if "from application_settings" in sql:
+            self.result = {
+                "timezone": "America/New_York",
+                "reminders_enabled": 1,
+            }
+        elif "from reminder_rules" in sql:
+            self.result = self.rules
+        elif "from items as i" in sql:
+            self.result = [self.item.copy()]
+        elif "from recipients" in sql and "where (company_id = %s" in sql:
+            self.result = [{
+                "email_recipient_id": 19,
+                "company_id": 3,
+                "item_record_id": 11,
+                "email": "recipient@example.com",
+                "email_recipient_status": "active",
+                "email_recipient_enabled": 1,
+                "email_recipient_employee_id": None,
+            }]
+        elif "from notification_templates" in sql:
+            self.result = [
+                {"channel": "email", "enabled": "1"},
+                {"channel": "slack", "enabled": 0},
+                {"channel": "sms", "enabled": 0},
+            ]
+        else:
+            raise AssertionError(f"Unexpected preview query: {sql}")
+
+    def fetchone(self):
+        return self.result
+
+    def fetchall(self):
+        return self.result
+
+    def close(self):
+        pass
+
+
+class UpcomingEmailPreviewConnection:
+    def __init__(self, cursor):
+        self.preview_cursor = cursor
+
+    def cursor(self, dictionary=False):
+        return self.preview_cursor
+
+    def close(self):
+        pass
+
+
 class EmailSchedulerDeliveryTests(unittest.TestCase):
     def setUp(self):
+        catch_up_env = patch.dict(
+            os.environ,
+            {
+                "EMAIL_CATCH_UP_WINDOW_MINUTES": "1440",
+                "EMAIL_ENABLED": "false",
+            },
+        )
+        catch_up_env.start()
+        self.addCleanup(catch_up_env.stop)
         self.now = datetime(
             2026,
             12,
@@ -83,6 +200,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         stale_pending=None,
         send_result=None,
         run_type="automatic",
+        now=None,
     ):
         cursor = EmailFakeCursor(
             app_email_enabled=app_email_enabled,
@@ -127,7 +245,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         ):
             result = scheduler_model.run_email_scheduler(
                 None,
-                now=self.now,
+                now=self.now if now is None else now,
                 run_type=run_type,
             )
         return result, cursor, connection, send
@@ -248,6 +366,273 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertIn("template is disabled", result["skippedReminders"][0]["reason"])
         self.assertFalse(cursor.attempt_records)
         send.assert_not_called()
+
+    def test_application_email_setting_string_one_is_loaded_as_enabled(self):
+        result, cursor, _connection, send = self.run_email_scheduler(
+            app_email_enabled="1",
+        )
+
+        self.assertEqual(result["successfulNotifications"], 1)
+        settings_queries = [
+            query for query in cursor.queries
+            if (
+                "select timezone, reminders_enabled, email_enabled "
+                "from application_settings"
+            ) in query
+        ]
+        self.assertEqual(len(settings_queries), 1)
+        run_details = json.loads(cursor.activity_records[-1][-1])
+        self.assertTrue(run_details["application_email_enabled"])
+        self.assertEqual(run_details["catch_up_window_minutes"], 1440)
+        send.assert_called_once()
+
+    def test_application_email_setting_string_zero_is_disabled(self):
+        result, cursor, _connection, send = self.run_email_scheduler(
+            app_email_enabled="0",
+        )
+
+        self.assertIn(
+            "application settings",
+            result["skippedReminders"][0]["reason"],
+        )
+        run_details = json.loads(cursor.activity_records[-1][-1])
+        self.assertFalse(run_details["application_email_enabled"])
+        send.assert_not_called()
+
+    def test_application_email_setting_is_read_again_on_next_run(self):
+        disabled, _cursor, _connection, disabled_send = (
+            self.run_email_scheduler(app_email_enabled=0)
+        )
+        enabled, _cursor, _connection, enabled_send = (
+            self.run_email_scheduler(app_email_enabled=1)
+        )
+
+        self.assertIn(
+            "application settings",
+            disabled["skippedReminders"][0]["reason"],
+        )
+        self.assertEqual(enabled["successfulNotifications"], 1)
+        disabled_send.assert_not_called()
+        enabled_send.assert_called_once()
+
+    def test_email_overdue_window_keeps_slack_grace_policy_separate(self):
+        item, rule = self.due[0]
+        due = [(item, rule)]
+        zone = "America/New_York"
+        window = timedelta(minutes=1440)
+
+        for delay in (
+            timedelta(seconds=34),
+            timedelta(seconds=35),
+            timedelta(minutes=5),
+            timedelta(hours=6),
+        ):
+            with self.subTest(delay=delay):
+                current_due, missed_due = (
+                    scheduler_model._partition_automatic_email_due_reminders(
+                        due,
+                        self.now + delay,
+                        {},
+                        zone,
+                        window,
+                    )
+                )
+                self.assertEqual(current_due, due)
+                self.assertEqual(missed_due, [])
+
+        current_due, missed_due = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                due,
+                self.now + window + timedelta(seconds=1),
+                {},
+                zone,
+                window,
+            )
+        )
+        self.assertEqual(current_due, [])
+        self.assertEqual(missed_due, due)
+
+    def test_email_catch_up_sends_reminder_overdue_by_hours(self):
+        result, cursor, _connection, send = self.run_email_scheduler(
+            now=self.now + timedelta(hours=6),
+        )
+
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(cursor.records_created[0]["status"], "sent")
+        send.assert_called_once()
+
+    def test_reminder_older_than_email_window_is_skipped_with_clear_reason(self):
+        result, cursor, _connection, send = self.run_email_scheduler(
+            now=self.now + timedelta(days=1, seconds=1),
+        )
+
+        self.assertIn(
+            "1440 minutes overdue",
+            result["skippedReminders"][0]["reason"],
+        )
+        self.assertIn(
+            "catch-up window",
+            cursor.records_created[0]["error_message"],
+        )
+        self.assertFalse(cursor.attempt_records)
+        send.assert_not_called()
+
+    def test_future_email_reminder_is_not_sent_early(self):
+        result, _cursor, _connection, send = self.run_email_scheduler(
+            now=self.now - timedelta(seconds=1),
+        )
+
+        self.assertIsNone(result)
+        send.assert_not_called()
+
+    def test_catch_up_does_not_bypass_existing_delivery_cycle(self):
+        for status, attempt_status in (
+            ("sent", "sent"),
+            ("pending", "pending"),
+            ("retrying", "failed"),
+        ):
+            with self.subTest(status=status):
+                existing = {
+                    "id": 42,
+                    "item_record_id": 11,
+                    "reminder_rule_id": 3,
+                    "renewal_cycle_id": "cycle-1",
+                    "channel": "email",
+                    "status": status,
+                    "retry_count": 1,
+                    "attempt_records": [{
+                        "id": 920,
+                        "reminder_log_id": 42,
+                        "attempt_number": 1,
+                        "status": attempt_status,
+                    }],
+                }
+
+                result, cursor, _connection, send = self.run_email_scheduler(
+                    existing=existing,
+                    now=self.now + timedelta(hours=6),
+                )
+
+                self.assertIsNone(result)
+                self.assertEqual(cursor.records_created, [])
+                send.assert_not_called()
+
+    def test_catch_up_isolated_by_renewal_cycle(self):
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "previous-cycle",
+            "channel": "email",
+            "status": "sent",
+            "retry_count": 1,
+            "attempt_records": [{
+                "id": 920,
+                "reminder_log_id": 42,
+                "attempt_number": 1,
+                "status": "sent",
+            }],
+        }
+        self.items[0]["renewal_cycle_id"] = "current-cycle"
+
+        result, cursor, _connection, send = self.run_email_scheduler(
+            existing=existing,
+            now=self.now + timedelta(hours=6),
+        )
+
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(cursor.records_created[0]["renewal_cycle_id"], "current-cycle")
+        send.assert_called_once()
+
+    def test_concurrent_email_reservation_does_not_send_twice(self):
+        cursor = ConcurrentEmailReservationCursor(
+            existing={
+                "id": 42,
+                "item_record_id": 11,
+                "reminder_rule_id": 3,
+                "renewal_cycle_id": "cycle-1",
+                "channel": "email",
+                "status": "scheduled",
+            },
+        )
+
+        reservation, reason = scheduler_model._reserve_email_reminder(
+            cursor,
+            run_id=77,
+            item=self.items[0],
+            rule=self.rules[0],
+            scheduled_at=self.now,
+            timezone_name="America/New_York",
+            cycle_id="cycle-1",
+            email_address="recipient@example.com",
+            message_snapshot="{}",
+            reserved_at=self.now,
+        )
+
+        self.assertIsNone(reservation)
+        self.assertIn("reserved by another run", reason)
+        self.assertEqual(cursor.attempt_records, [])
+
+    def test_retry_is_not_due_before_five_minutes_and_is_due_at_five(self):
+        candidate = {
+            "timezone_snapshot": "America/New_York",
+            "next_retry_at": datetime(2026, 12, 1, 9, 5),
+        }
+
+        self.assertFalse(scheduler_model._is_retry_due(
+            candidate,
+            datetime(2026, 12, 1, 14, 4, 59, tzinfo=timezone.utc),
+        ))
+        self.assertTrue(scheduler_model._is_retry_due(
+            candidate,
+            datetime(2026, 12, 1, 14, 5, tzinfo=timezone.utc),
+        ))
+
+    def test_email_catch_up_setting_defaults_and_rejects_invalid_values(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EMAIL_CATCH_UP_WINDOW_MINUTES", None)
+            self.assertEqual(
+                scheduler_model._email_catch_up_window_minutes(),
+                1440,
+            )
+
+            with patch.dict(
+                os.environ,
+                {"EMAIL_CATCH_UP_WINDOW_MINUTES": "90"},
+            ):
+                self.assertEqual(
+                    scheduler_model._email_catch_up_window_minutes(),
+                    90,
+                )
+
+        with patch.dict(
+            os.environ,
+            {"EMAIL_CATCH_UP_WINDOW_MINUTES": "not-a-number"},
+        ):
+            with self.assertRaisesRegex(ValueError, "EMAIL_CATCH_UP_WINDOW_MINUTES"):
+                scheduler_model._email_catch_up_window_minutes()
+
+    def test_upcoming_preview_matches_email_channel_eligibility(self):
+        filters = {"page": 1, "page_size": 100}
+        eligible_cursor = UpcomingEmailPreviewCursor(app_email_enabled="1")
+        with patch.object(
+            scheduler_model,
+            "_get_connection",
+            return_value=UpcomingEmailPreviewConnection(eligible_cursor),
+        ):
+            eligible = scheduler_model.get_upcoming_reminders(filters)
+
+        self.assertIn("email", eligible["records"][0]["channels"])
+
+        disabled_cursor = UpcomingEmailPreviewCursor(app_email_enabled="0")
+        with patch.object(
+            scheduler_model,
+            "_get_connection",
+            return_value=UpcomingEmailPreviewConnection(disabled_cursor),
+        ):
+            disabled = scheduler_model.get_upcoming_reminders(filters)
+
+        self.assertNotIn("email", disabled["records"][0]["channels"])
 
     def test_employee_email_is_not_used_when_recipient_email_is_missing(self):
         self.items[0]["email_recipient_email"] = None

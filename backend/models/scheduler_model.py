@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,7 @@ from models.slack_service import (
 
 SCHEDULER_POLL_INTERVAL_SECONDS = 30
 AUTOMATIC_DUE_GRACE_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS + 5
+DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES = 24 * 60
 MISSED_AUTOMATIC_REMINDER_REASON = (
     "Skipped because its scheduled time was more than "
     f"{AUTOMATIC_DUE_GRACE_SECONDS} seconds overdue."
@@ -78,6 +80,47 @@ def _scheduled_datetime(expiry_date, interval_unit, interval_value):
     if interval_unit == "months":
         return _add_months(expiry_date, -int(interval_value))
     return expiry_date - timedelta(days=int(interval_value))
+
+
+def _database_boolean(value, field):
+    if isinstance(value, bool):
+        return value
+    if value in (0, 1) and not isinstance(value, str):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true"}:
+            return True
+        if normalized in {"0", "false"}:
+            return False
+    raise ValueError(f"{field} must contain a boolean value.")
+
+
+def _email_catch_up_window_minutes():
+    raw_value = os.getenv(
+        "EMAIL_CATCH_UP_WINDOW_MINUTES",
+        str(DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES),
+    ).strip()
+    try:
+        minutes = int(raw_value)
+        timedelta(minutes=minutes)
+    except (ValueError, OverflowError) as error:
+        raise ValueError(
+            "EMAIL_CATCH_UP_WINDOW_MINUTES must be a non-negative whole number."
+        ) from error
+    if minutes < 0:
+        raise ValueError(
+            "EMAIL_CATCH_UP_WINDOW_MINUTES must be a non-negative whole number."
+        )
+    return minutes
+
+
+def _email_overdue_skip_reason(window_minutes):
+    return (
+        "Skipped because its scheduled time was more than "
+        f"{window_minutes} minutes overdue, beyond the configured email "
+        "catch-up window."
+    )
 
 
 def _as_time(value):
@@ -273,16 +316,25 @@ def _email_ineligibility_reason(item, email_template, app_email_enabled):
         or item.get("email_recipient_status") != "active"
     ):
         return "No active recipient is assigned to this company and item."
-    if not item.get("email_recipient_enabled"):
+    if not _database_boolean(
+        item.get("email_recipient_enabled"),
+        "recipients.email_enabled",
+    ):
         return "Email is disabled for the matched recipient."
     address = item.get("email_recipient_email")
     if not isinstance(address, str) or not address.strip():
         return "The matched recipient has no email address."
     if not is_valid_email_address(address.strip()):
         return "The matched recipient email address is invalid."
-    if not app_email_enabled:
+    if not _database_boolean(
+        app_email_enabled,
+        "application_settings.email_enabled",
+    ):
         return "Email reminders are disabled in application settings."
-    if not email_template.get("enabled", False):
+    if not _database_boolean(
+        email_template.get("enabled", False),
+        "email notification template enabled",
+    ):
         return "The email notification template is disabled."
     return None
 
@@ -345,7 +397,10 @@ def _attach_email_recipients(cursor, items):
                 and is_valid_email_address(email.strip())
             )
             active = recipient["email_recipient_status"] == "active"
-            enabled = bool(recipient["email_recipient_enabled"])
+            enabled = _database_boolean(
+                recipient["email_recipient_enabled"],
+                "recipients.email_enabled",
+            )
             eligible = active and enabled and valid_email
             return (
                 0 if eligible else 1,
@@ -360,8 +415,9 @@ def _attach_email_recipients(cursor, items):
             "email_recipient_id": selected["email_recipient_id"],
             "email_recipient_email": selected.get("email"),
             "email_recipient_status": selected["email_recipient_status"],
-            "email_recipient_enabled": bool(
-                selected["email_recipient_enabled"]
+            "email_recipient_enabled": _database_boolean(
+                selected["email_recipient_enabled"],
+                "recipients.email_enabled",
             ),
             "email_recipient_employee_id": selected.get(
                 "email_recipient_employee_id"
@@ -471,7 +527,16 @@ def get_upcoming_reminders(filters):
             FROM notification_templates
             """
         )
-        templates = {row["channel"]: bool(row["enabled"]) for row in cursor.fetchall()}
+        templates = {}
+        for row in cursor.fetchall():
+            templates[row["channel"]] = (
+                _database_boolean(
+                    row["enabled"],
+                    "email notification template enabled",
+                )
+                if row["channel"] == "email"
+                else bool(row["enabled"])
+            )
 
         reminders = []
         for item in items:
@@ -545,9 +610,15 @@ def get_upcoming_reminders(filters):
                 if filters.get("channel") and filters["channel"] not in channels:
                     continue
 
-                if not app_settings["reminders_enabled"]:
+                if not _database_boolean(
+                    app_settings["reminders_enabled"],
+                    "application_settings.reminders_enabled",
+                ):
                     status = "Reminders Disabled"
-                elif item["stop_all_messages"]:
+                elif _database_boolean(
+                    item["stop_all_messages"],
+                    "scheduler_settings.stop_all_messages",
+                ):
                     status = "Stop All Messages Enabled"
                 elif not channels:
                     status = "No Active Recipient or Enabled Channel"
@@ -668,14 +739,20 @@ def _get_due_reminders(cursor, now):
     cursor.execute(
         "SELECT channel, enabled, subject, body FROM notification_templates"
     )
-    templates = {
-        row["channel"]: {
-            "enabled": bool(row["enabled"]),
+    templates = {}
+    for row in cursor.fetchall() or []:
+        templates[row["channel"]] = {
+            "enabled": (
+                _database_boolean(
+                    row["enabled"],
+                    "email notification template enabled",
+                )
+                if row["channel"] == "email"
+                else bool(row["enabled"])
+            ),
             "body": row["body"],
             "subject": row.get("subject"),
         }
-        for row in cursor.fetchall() or []
-    }
 
     due = [
         (item, rule)
@@ -759,6 +836,61 @@ def _partition_automatic_due_reminders(due, now, existing_reminders):
             missed_due.append((item, rule))
             continue
         current_due.append((item, rule))
+    return current_due, missed_due
+
+
+def _partition_automatic_email_due_reminders(
+    due,
+    now,
+    existing_reminders,
+    timezone_name,
+    catch_up_window,
+):
+    zone = ZoneInfo(timezone_name)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=zone)
+    else:
+        now = now.astimezone(zone)
+    now_utc = now.astimezone(timezone.utc)
+    cutoff_utc = now_utc - catch_up_window
+    current_due = []
+    missed_due = []
+
+    for item, rule in due:
+        cycle_key = (
+            item["item_record_id"],
+            rule["id"],
+            item.get("renewal_cycle_id"),
+        )
+        existing = existing_reminders.get(cycle_key)
+        if existing:
+            status = existing.get("status") if isinstance(existing, dict) else existing
+            attempt_count = (
+                int(existing.get("attempt_count") or 0)
+                if isinstance(existing, dict)
+                else 0
+            )
+            if status not in {"scheduled", "skipped"} or attempt_count:
+                continue
+
+        scheduled_at = _scheduled_datetime(
+            item["expiry_date"],
+            rule["interval_unit"],
+            rule["interval_value"],
+        )
+        if scheduled_at.tzinfo is None:
+            scheduled_at = scheduled_at.replace(tzinfo=zone)
+        else:
+            scheduled_at = scheduled_at.astimezone(zone)
+        scheduled_utc = scheduled_at.astimezone(timezone.utc)
+
+        if scheduled_utc > now_utc:
+            continue
+        if scheduled_utc < cutoff_utc:
+            missed_due.append((item, rule))
+            continue
+        current_due.append((item, rule))
+
     return current_due, missed_due
 
 
@@ -3083,6 +3215,22 @@ def run_email_scheduler(
             raise SchedulerRecordNotFoundError
 
         timezone_name = app_settings["timezone"]
+        application_email_enabled = _database_boolean(
+            app_settings["email_enabled"],
+            "application_settings.email_enabled",
+        )
+        application_reminders_enabled = _database_boolean(
+            app_settings["reminders_enabled"],
+            "application_settings.reminders_enabled",
+        )
+        scheduler_enabled = _database_boolean(
+            settings["enabled"],
+            "scheduler_settings.enabled",
+        )
+        stop_all_messages = _database_boolean(
+            settings["stop_all_messages"],
+            "scheduler_settings.stop_all_messages",
+        )
         zone = ZoneInfo(timezone_name)
         current = now or datetime.now(zone)
         if current.tzinfo is None:
@@ -3093,21 +3241,25 @@ def run_email_scheduler(
         items, _, templates, due = _get_due_reminders(cursor, local_now_naive)
         email_template = templates.get("email", {})
         paused_reason = None
-        if settings["stop_all_messages"]:
+        if stop_all_messages:
             paused_reason = "Stop All Messages is enabled."
-        elif not app_settings["reminders_enabled"]:
+        elif not application_reminders_enabled:
             paused_reason = "Reminders are disabled in application settings."
         existing_cycles = {}
         missed_due = []
+        email_catch_up_window_minutes = None
         if run_type == "automatic":
-            if not settings["enabled"] or paused_reason:
+            if not scheduler_enabled or paused_reason:
                 connection.rollback()
                 return None
+            email_catch_up_window_minutes = _email_catch_up_window_minutes()
             existing_cycles = _get_existing_email_reminder_statuses(cursor, due)
-            due, missed_due = _partition_automatic_due_reminders(
+            due, missed_due = _partition_automatic_email_due_reminders(
                 due,
-                local_now_naive,
+                local_now,
                 existing_cycles,
+                timezone_name,
+                timedelta(minutes=email_catch_up_window_minutes),
             )
             if not include_new_due:
                 due = []
@@ -3137,12 +3289,16 @@ def run_email_scheduler(
                 reason := _email_ineligibility_reason(
                     item,
                     email_template,
-                    app_settings["email_enabled"],
+                    application_email_enabled,
                 )
             )
         ]
         skip_candidates = [
-            (item, rule, MISSED_AUTOMATIC_REMINDER_REASON)
+            (
+                item,
+                rule,
+                _email_overdue_skip_reason(email_catch_up_window_minutes),
+            )
             for item, rule in missed_due
         ] + (
             [(item, rule, paused_reason) for item, rule in due]
@@ -3229,7 +3385,7 @@ def run_email_scheduler(
             reason = _email_ineligibility_reason(
                 item,
                 email_template,
-                app_settings["email_enabled"],
+                application_email_enabled,
             )
             if reason:
                 continue
@@ -3337,7 +3493,7 @@ def run_email_scheduler(
                 reason = _email_ineligibility_reason(
                     item,
                     email_template,
-                    app_settings["email_enabled"],
+                    application_email_enabled,
                 )
             original_email = candidate.get("recipient_snapshot")
             current_email = candidate.get("current_email")
@@ -3502,6 +3658,8 @@ def run_email_scheduler(
                 "retry_scheduled": retry_scheduled,
                 "skipped": len(skipped_reminders),
                 "duplicate_skips": duplicate_skips,
+                "application_email_enabled": application_email_enabled,
+                "catch_up_window_minutes": email_catch_up_window_minutes,
             },
         )
         connection.commit()

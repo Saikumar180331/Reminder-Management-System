@@ -1,6 +1,7 @@
 import os
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 
@@ -109,6 +110,9 @@ class FakeCursor:
 
 class SecurityHardeningTests(unittest.TestCase):
     def setUp(self):
+        environment_patch = patch.dict(os.environ, TEST_ENV)
+        environment_patch.start()
+        self.addCleanup(environment_patch.stop)
         self.application = backend_app.create_app()
         self.application.config.update(TESTING=True)
         self.client = self.application.test_client()
@@ -139,6 +143,11 @@ class SecurityHardeningTests(unittest.TestCase):
                 "database": TEST_ENV["MYSQL_DATABASE"],
                 "user": TEST_ENV["MYSQL_USER"],
                 "password": TEST_ENV["MYSQL_PASSWORD"],
+                "ssl_ca": str(
+                    Path(__file__).resolve().parents[1] / "isrgrootx1.pem"
+                ),
+                "ssl_verify_cert": True,
+                "ssl_verify_identity": True,
             },
         )
 
