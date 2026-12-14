@@ -6,7 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from test_scheduler_slack_delivery import FakeConnection, FakeCursor, due_reminders
+from test_scheduler_slack_delivery import (
+    FakeConnection,
+    FakeCursor,
+    QuerySequenceCursor,
+    due_reminders,
+)
 import models.scheduler_model as scheduler_model
 
 
@@ -182,6 +187,14 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "email_recipient_enabled": True,
             "email_recipient_employee_id": None,
             "employee_email": "employee@example.com",
+            "created_at_timestamp": datetime(
+                2026,
+                11,
+                1,
+                9,
+                0,
+                tzinfo=ZoneInfo("America/New_York"),
+            ).timestamp(),
         })
         self.templates["email"] = {
             "enabled": True,
@@ -249,6 +262,186 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 run_type=run_type,
             )
         return result, cursor, connection, send
+
+    @staticmethod
+    def reminder_rules():
+        return [
+            {
+                "id": index,
+                "rule_code": rule_code,
+                "name": name,
+                "interval_unit": unit,
+                "interval_value": value,
+            }
+            for index, (rule_code, name, unit, value) in enumerate((
+                ("6_MONTHS", "6 Months Before", "months", 6),
+                ("5_MONTHS", "5 Months Before", "months", 5),
+                ("4_MONTHS", "4 Months Before", "months", 4),
+                ("3_MONTHS", "3 Months Before", "months", 3),
+                ("2_MONTHS", "2 Months Before", "months", 2),
+                ("1_MONTH", "1 Month Before", "months", 1),
+                ("14_DAYS", "14 Days Before", "days", 14),
+                ("1_DAY", "1 Day Before", "days", 1),
+                ("EXPIRY_DAY", "On Expiry Date", "days", 0),
+            ), start=1)
+        ]
+
+    def due_for_item(self, *, expiry_date, created_at, now):
+        item = {
+            "item_record_id": 11,
+            "item_id": "CERT-11",
+            "item_name": "Certificate",
+            "expiry_date": expiry_date,
+            "created_at_timestamp": created_at.timestamp(),
+        }
+        cursor = QuerySequenceCursor([
+            self.reminder_rules(),
+            [item],
+            [{"channel": "email", "enabled": 1, "subject": "", "body": ""}],
+        ])
+        due = scheduler_model._get_due_reminders(
+            cursor,
+            now.replace(tzinfo=None),
+            "America/New_York",
+        )[3]
+        return scheduler_model._filter_new_email_due_reminders(
+            due,
+            {},
+            "America/New_York",
+        )
+
+    def test_item_added_on_expiry_date_only_generates_expiry_day_rule(self):
+        zone = ZoneInfo("America/New_York")
+        expiry = datetime(2026, 12, 11, 17, 48, 2)
+        created_at = datetime(2026, 12, 11, 17, 48, 3, tzinfo=zone)
+
+        due = self.due_for_item(
+            expiry_date=expiry,
+            created_at=created_at,
+            now=created_at,
+        )
+
+        self.assertEqual([rule["rule_code"] for _, rule in due], ["EXPIRY_DAY"])
+
+    def test_item_added_one_day_before_expiry_generates_one_day_rule(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 12, 10, 9, 0, tzinfo=zone)
+
+        due = self.due_for_item(
+            expiry_date=datetime(2026, 12, 11, 9, 0),
+            created_at=now,
+            now=now,
+        )
+
+        self.assertEqual([rule["rule_code"] for _, rule in due], ["1_DAY"])
+
+    def test_item_added_fourteen_days_before_expiry_generates_fourteen_day_rule(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=zone)
+
+        due = self.due_for_item(
+            expiry_date=datetime(2026, 12, 15, 9, 0),
+            created_at=now,
+            now=now,
+        )
+
+        self.assertEqual([rule["rule_code"] for _, rule in due], ["14_DAYS"])
+
+    def test_item_added_several_months_before_expiry_keeps_future_rules_eligible(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=zone)
+        expiry = scheduler_model._add_months(now, 4).replace(tzinfo=None)
+        created_at_timestamp = now.timestamp()
+        item = {
+            "item_record_id": 11,
+            "item_id": "CERT-11",
+            "item_name": "Certificate",
+            "expiry_date": expiry,
+            "created_at_timestamp": created_at_timestamp,
+        }
+        rules = self.reminder_rules()
+        eligible = [
+            rule["rule_code"]
+            for rule in rules
+            if scheduler_model._is_rule_scheduled_after_item_creation(
+                item,
+                rule,
+                "America/New_York",
+            )
+        ]
+
+        self.assertEqual(
+            eligible,
+            [
+                "4_MONTHS",
+                "3_MONTHS",
+                "2_MONTHS",
+                "1_MONTH",
+                "14_DAYS",
+                "1_DAY",
+                "EXPIRY_DAY",
+            ],
+        )
+
+    def test_new_york_dst_boundary_preserves_expiry_datetime_milliseconds(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 3, 8, 3, 0, 0, 500000, tzinfo=zone)
+        created_at = datetime(2026, 3, 8, 3, 0, tzinfo=zone)
+        due = self.due_for_item(
+            expiry_date=now.replace(tzinfo=None),
+            created_at=created_at,
+            now=now,
+        )
+
+        self.assertEqual([rule["rule_code"] for _, rule in due], ["EXPIRY_DAY"])
+        self.assertEqual(
+            scheduler_model._scheduled_datetime(
+                due[0][0]["expiry_date"],
+                due[0][1]["interval_unit"],
+                due[0][1]["interval_value"],
+            ),
+            datetime(2026, 3, 8, 3, 0, 0, 500000),
+        )
+
+    def test_scheduler_passes_each_selected_rule_as_email_interval(self):
+        for rule in self.reminder_rules():
+            with self.subTest(rule=rule["rule_code"]):
+                item = dict(self.items[0])
+                if rule["interval_unit"] == "months":
+                    item["expiry_date"] = scheduler_model._add_months(
+                        self.now.replace(tzinfo=None),
+                        rule["interval_value"],
+                    )
+                else:
+                    item["expiry_date"] = self.now.replace(
+                        tzinfo=None
+                    ) + timedelta(days=rule["interval_value"])
+                item.update({
+                    "email_recipient_id": 19,
+                    "email_recipient_email": "recipient@example.com",
+                    "email_recipient_status": "active",
+                    "email_recipient_enabled": True,
+                    "email_recipient_employee_id": None,
+                })
+                self.templates["email"]["subject"] = (
+                    "Subject: {reminder_interval}"
+                )
+                self.templates["email"]["body"] = (
+                    "Body: {reminder_interval}"
+                )
+                _result, _cursor, _connection, send = self.run_email_scheduler(
+                    items=[item],
+                    due=[(item, rule)],
+                )
+
+                subject = send.call_args.args[1]
+                text_body = send.call_args.args[2]
+                self.assertEqual(subject, f"Subject: {rule['name']}")
+                self.assertEqual(text_body, f"Body: {rule['name']}")
+                self.assertNotIn(
+                    "{reminder_interval}",
+                    subject + text_body + send.call_args.args[3],
+                )
 
     def test_success_reserves_before_sending_and_records_sent_not_delivered(self):
         cursor = EmailFakeCursor()

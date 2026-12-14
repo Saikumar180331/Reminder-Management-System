@@ -143,7 +143,14 @@ def _format_expiry_date(value):
     return None
 
 
-def render_email_template(template, item, *, subject, reminder_name):
+def render_email_template(
+    template,
+    item,
+    *,
+    subject,
+    reminder_name,
+    reminder_interval=None,
+):
     expiry_date = _format_expiry_date(item.get("expiry_date")) or ""
     values = {
         "company_name": item.get("company_name") or "",
@@ -151,6 +158,7 @@ def render_email_template(template, item, *, subject, reminder_name):
         "item_name": item.get("item_name") or "",
         "expiry_date": expiry_date,
         "reminder_name": reminder_name or "",
+        "reminder_interval": reminder_interval or "",
         "rule_name": reminder_name or "",
         "employee_name": "",
         "employee_email": "",
@@ -172,6 +180,7 @@ def format_email_reminder(
     *,
     template_body=None,
     reminder_name=None,
+    reminder_interval=None,
 ):
     if template_body:
         plain_text = render_email_template(
@@ -179,6 +188,7 @@ def format_email_reminder(
             item,
             subject=subject,
             reminder_name=reminder_name,
+            reminder_interval=reminder_interval,
         )
         escaped_text = html.escape(plain_text).replace("\n", "<br>")
         html_body = (

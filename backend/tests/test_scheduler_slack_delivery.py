@@ -579,6 +579,12 @@ def due_reminders(
         "company_name": "NextGen Solutions Corporation",
         "employee_id": employee_id,
         "expiry_date": expiry_date,
+        "created_at_timestamp": datetime(
+            2026,
+            11,
+            1,
+            tzinfo=ZoneInfo("America/New_York"),
+        ).timestamp(),
         "employee_name": "Example Employee",
         "recipient_id": recipient_id,
         "recipient_status": recipient_status,
@@ -1006,7 +1012,16 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             "interval_unit": "days",
             "interval_value": 0,
         }
-        item = {"item_record_id": 11, "expiry_date": datetime(2026, 12, 3, 13, 0)}
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2026, 12, 3, 13, 0),
+            "created_at_timestamp": datetime(
+                2026,
+                12,
+                1,
+                tzinfo=ZoneInfo("America/New_York"),
+            ).timestamp(),
+        }
         templates = [{"channel": "slack", "enabled": 1, "body": "expiry"}]
         before_due = QuerySequenceCursor([[rule], [item], templates])
         due_now = QuerySequenceCursor([[rule], [item], templates])
@@ -1015,12 +1030,14 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             scheduler_model._get_due_reminders(
                 before_due,
                 datetime(2026, 12, 3, 12, 59, 59),
+                "America/New_York",
             )[3],
             [],
         )
         due = scheduler_model._get_due_reminders(
             due_now,
             datetime(2026, 12, 3, 13, 0),
+            "America/New_York",
         )[3]
         self.assertEqual(due, [(item, rule)])
         self.assertEqual(
@@ -1030,6 +1047,47 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 rule["interval_value"],
             ),
             datetime(2026, 12, 3, 13, 0),
+        )
+
+    def test_slack_due_selection_keeps_rules_before_item_creation_eligible(self):
+        zone = ZoneInfo("America/New_York")
+        created_at = datetime(2026, 12, 3, 13, 0, 10, tzinfo=zone)
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2026, 12, 3, 13, 0),
+            "created_at_timestamp": created_at.timestamp(),
+        }
+        rules = [
+            {
+                "id": 2,
+                "rule_code": "1_DAY",
+                "name": "1 Day Before",
+                "interval_unit": "days",
+                "interval_value": 1,
+            },
+            {
+                "id": 3,
+                "rule_code": "EXPIRY_DAY",
+                "name": "On Expiry Date",
+                "interval_unit": "days",
+                "interval_value": 0,
+            },
+        ]
+        cursor = QuerySequenceCursor([
+            rules,
+            [item],
+            [{"channel": "slack", "enabled": 1, "body": "expiry"}],
+        ])
+
+        due = scheduler_model._get_due_reminders(
+            cursor,
+            created_at.replace(tzinfo=None),
+            "America/New_York",
+        )[3]
+
+        self.assertEqual(
+            [rule["rule_code"] for _, rule in due],
+            ["1_DAY", "EXPIRY_DAY"],
         )
 
     def test_failure_records_provider_reason_and_is_not_reported_as_sent(self):
@@ -1406,6 +1464,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         scheduler_model._get_due_reminders(
             due_cursor,
             date(2026, 12, 1),
+            "America/New_York",
         )
         due_query = due_cursor.queries[1]
         self.assertIn("sr.company_id = i.company_id", due_query)

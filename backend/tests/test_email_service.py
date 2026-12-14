@@ -505,6 +505,42 @@ class EmailServiceTests(unittest.TestCase):
         self.assertNotIn("private@example.com", plain_text + html_body)
         self.assertIn("&lt;Acme&gt;", html_body)
 
+    def test_reminder_interval_placeholder_renders_every_supported_rule(self):
+        reminder_rules = (
+            "6 Months Before",
+            "5 Months Before",
+            "4 Months Before",
+            "3 Months Before",
+            "2 Months Before",
+            "1 Month Before",
+            "14 Days Before",
+            "1 Day Before",
+            "On Expiry Date",
+        )
+
+        for expected in reminder_rules:
+            with self.subTest(expected=expected):
+                plain_text, html_body = email_service.format_email_reminder(
+                    {"item_name": "Certificate"},
+                    "Expiry reminder",
+                    template_body="Reminder: {reminder_interval}",
+                    reminder_interval=expected,
+                )
+
+                self.assertEqual(plain_text, f"Reminder: {expected}")
+                self.assertIn(expected, html_body)
+                self.assertNotIn("{reminder_interval}", plain_text + html_body)
+
+    def test_missing_reminder_interval_never_leaves_its_placeholder(self):
+        plain_text, html_body = email_service.format_email_reminder(
+            {"item_name": "Certificate"},
+            "Expiry reminder",
+            template_body="Reminder: {reminder_interval}",
+        )
+
+        self.assertEqual(plain_text, "Reminder: ")
+        self.assertNotIn("{reminder_interval}", plain_text + html_body)
+
 
 if __name__ == "__main__":
     unittest.main()

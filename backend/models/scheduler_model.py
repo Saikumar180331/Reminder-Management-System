@@ -83,6 +83,25 @@ def _scheduled_datetime(expiry_date, interval_unit, interval_value):
     return expiry_date - timedelta(days=int(interval_value))
 
 
+def _is_rule_scheduled_after_item_creation(item, rule, timezone_name):
+    created_at_utc = datetime.fromtimestamp(
+        float(item["created_at_timestamp"]),
+        timezone.utc,
+    )
+    created_at_local = created_at_utc.astimezone(
+        ZoneInfo(timezone_name)
+    ).replace(tzinfo=None)
+    scheduled_at = _scheduled_datetime(
+        item["expiry_date"],
+        rule["interval_unit"],
+        rule["interval_value"],
+    )
+    return scheduled_at >= created_at_local or (
+        int(rule["interval_value"]) == 0
+        and scheduled_at.date() == created_at_local.date()
+    )
+
+
 def _database_boolean(value, field):
     if isinstance(value, bool):
         return value
@@ -670,7 +689,7 @@ def get_upcoming_reminders(filters):
         connection.close()
 
 
-def _get_due_reminders(cursor, now):
+def _get_due_reminders(cursor, now, timezone_name):
     now = as_local_datetime(now)
     cursor.execute(
         """
@@ -692,6 +711,7 @@ def _get_due_reminders(cursor, now):
             c.company_name,
             i.employee_id,
             i.expiry_date,
+            UNIX_TIMESTAMP(i.created_at) AS created_at_timestamp,
             e.name AS employee_name,
             r.id AS recipient_id,
             r.status AS recipient_status,
@@ -1151,7 +1171,21 @@ def run_safe_scheduler(admin_id, now=None):
         items, _, templates, due = _get_due_reminders(
             cursor,
             local_now_naive,
+            timezone_name,
         )
+        existing_email_reminders = _get_existing_email_reminder_statuses(
+            cursor,
+            due,
+        )
+        email_due = _filter_new_email_due_reminders(
+            due,
+            existing_email_reminders,
+            timezone_name,
+        )
+        email_due_keys = {
+            (item["item_record_id"], rule["id"])
+            for item, rule in email_due
+        }
 
         run_status = "completed"
         paused_reason = None
@@ -1211,7 +1245,8 @@ def run_safe_scheduler(admin_id, now=None):
                     templates.get("email", {}),
                     app_settings["email_enabled"],
                 )
-                if email_reason is None:
+                email_key = (item["item_record_id"], rule["id"])
+                if email_reason is None and email_key in email_due_keys:
                     channels.append("email")
                 if (
                     recipient_active
@@ -1220,20 +1255,21 @@ def run_safe_scheduler(admin_id, now=None):
                 ):
                     channels.append("sms")
 
-                if _record_email_processing_status(
-                    cursor,
-                    run_id=run_id,
-                    item=item,
-                    rule=rule,
-                    scheduled_at=scheduled_at,
-                    timezone_name=timezone_name,
-                    cycle_id=item.get("renewal_cycle_id"),
-                    status="scheduled" if email_reason is None else "skipped",
-                    reason=email_reason,
-                ):
-                    processing_records += 1
-                else:
-                    duplicate_skips += 1
+                if email_key in email_due_keys:
+                    if _record_email_processing_status(
+                        cursor,
+                        run_id=run_id,
+                        item=item,
+                        rule=rule,
+                        scheduled_at=scheduled_at,
+                        timezone_name=timezone_name,
+                        cycle_id=item.get("renewal_cycle_id"),
+                        status="scheduled" if email_reason is None else "skipped",
+                        reason=email_reason,
+                    ):
+                        processing_records += 1
+                    else:
+                        duplicate_skips += 1
 
                 ineligibility_reason = _slack_ineligibility_reason(
                     item,
@@ -1318,20 +1354,21 @@ def run_safe_scheduler(admin_id, now=None):
                 skipped_reminders.append(
                     _skipped_slack_reminder(item, rule, paused_reason)
                 )
-                if _record_email_processing_status(
-                    cursor,
-                    run_id=run_id,
-                    item=item,
-                    rule=rule,
-                    scheduled_at=scheduled_at,
-                    timezone_name=timezone_name,
-                    cycle_id=item.get("renewal_cycle_id"),
-                    status="skipped",
-                    reason=paused_reason,
-                ):
-                    processing_records += 1
-                else:
-                    duplicate_skips += 1
+                if (item["item_record_id"], rule["id"]) in email_due_keys:
+                    if _record_email_processing_status(
+                        cursor,
+                        run_id=run_id,
+                        item=item,
+                        rule=rule,
+                        scheduled_at=scheduled_at,
+                        timezone_name=timezone_name,
+                        cycle_id=item.get("renewal_cycle_id"),
+                        status="skipped",
+                        reason=paused_reason,
+                    ):
+                        processing_records += 1
+                    else:
+                        duplicate_skips += 1
 
         cursor.execute(
             """
@@ -2010,6 +2047,7 @@ def run_slack_scheduler(
         items, _, templates, due = _get_due_reminders(
             cursor,
             local_now_naive,
+            timezone_name,
         )
         missed_due = []
         existing_cycles = {}
@@ -2630,6 +2668,26 @@ def _get_existing_email_reminder_statuses(cursor, due):
     }
 
 
+def _filter_new_email_due_reminders(due, existing_reminders, timezone_name):
+    return [
+        (item, rule)
+        for item, rule in due
+        if (
+            (
+                item["item_record_id"],
+                rule["id"],
+                item.get("renewal_cycle_id"),
+            )
+            in existing_reminders
+            or _is_rule_scheduled_after_item_creation(
+                item,
+                rule,
+                timezone_name,
+            )
+        )
+    ]
+
+
 def _get_email_retry_candidates(cursor):
     cursor.execute(
         """
@@ -3245,22 +3303,31 @@ def run_email_scheduler(
         local_now = current.astimezone(zone)
         local_now_naive = local_now.replace(tzinfo=None)
         now_utc = local_now.astimezone(timezone.utc)
-        items, _, templates, due = _get_due_reminders(cursor, local_now_naive)
+        items, _, templates, due = _get_due_reminders(
+            cursor,
+            local_now_naive,
+            timezone_name,
+        )
         email_template = templates.get("email", {})
         paused_reason = None
         if stop_all_messages:
             paused_reason = "Stop All Messages is enabled."
         elif not application_reminders_enabled:
             paused_reason = "Reminders are disabled in application settings."
-        existing_cycles = {}
+        if run_type == "automatic" and (not scheduler_enabled or paused_reason):
+            connection.rollback()
+            return None
+
+        existing_cycles = _get_existing_email_reminder_statuses(cursor, due)
+        due = _filter_new_email_due_reminders(
+            due,
+            existing_cycles,
+            timezone_name,
+        )
         missed_due = []
         email_catch_up_window_minutes = None
         if run_type == "automatic":
-            if not scheduler_enabled or paused_reason:
-                connection.rollback()
-                return None
             email_catch_up_window_minutes = _email_catch_up_window_minutes()
-            existing_cycles = _get_existing_email_reminder_statuses(cursor, due)
             due, missed_due = _partition_automatic_email_due_reminders(
                 due,
                 local_now,
@@ -3410,12 +3477,14 @@ def run_email_scheduler(
                 item,
                 subject=subject_template,
                 reminder_name=rule["name"],
+                reminder_interval=rule["name"],
             )
             text_body, html_body = format_email_reminder(
                 item,
                 subject,
                 template_body=email_template.get("body"),
                 reminder_name=rule["name"],
+                reminder_interval=rule["name"],
             )
             message_snapshot = _email_message_snapshot(
                 subject,
