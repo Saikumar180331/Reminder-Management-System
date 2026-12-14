@@ -102,6 +102,19 @@ def _is_rule_scheduled_after_item_creation(item, rule, timezone_name):
     )
 
 
+def _is_expiry_day_rule(rule):
+    return (
+        rule["interval_unit"] == "days"
+        and int(rule["interval_value"]) == 0
+    )
+
+
+def _is_overdue_email_rule_on_expiry_date(item, rule, now):
+    expiry_date = as_local_datetime(item["expiry_date"]).date()
+    current_date = as_local_datetime(now).date()
+    return expiry_date == current_date and not _is_expiry_day_rule(rule)
+
+
 def _database_boolean(value, field):
     if isinstance(value, bool):
         return value
@@ -1177,10 +1190,11 @@ def run_safe_scheduler(admin_id, now=None):
             cursor,
             due,
         )
-        email_due = _filter_new_email_due_reminders(
+        email_due = _filter_email_due_reminders(
             due,
             existing_email_reminders,
             timezone_name,
+            local_now_naive,
         )
         email_due_keys = {
             (item["item_record_id"], rule["id"])
@@ -2668,24 +2682,26 @@ def _get_existing_email_reminder_statuses(cursor, due):
     }
 
 
-def _filter_new_email_due_reminders(due, existing_reminders, timezone_name):
-    return [
-        (item, rule)
-        for item, rule in due
+def _filter_email_due_reminders(due, existing_reminders, timezone_name, now):
+    filtered_due = []
+    for item, rule in due:
+        if _is_overdue_email_rule_on_expiry_date(item, rule, now):
+            continue
+        cycle_key = (
+            item["item_record_id"],
+            rule["id"],
+            item.get("renewal_cycle_id"),
+        )
         if (
-            (
-                item["item_record_id"],
-                rule["id"],
-                item.get("renewal_cycle_id"),
-            )
-            in existing_reminders
+            cycle_key in existing_reminders
             or _is_rule_scheduled_after_item_creation(
                 item,
                 rule,
                 timezone_name,
             )
-        )
-    ]
+        ):
+            filtered_due.append((item, rule))
+    return filtered_due
 
 
 def _get_email_retry_candidates(cursor):
@@ -2713,6 +2729,8 @@ def _get_email_retry_candidates(cursor):
             i.expiry_date,
             c.company_name,
             rr.name AS rule_name,
+            rr.interval_unit,
+            rr.interval_value,
             rr.enabled AS rule_enabled,
             r.id AS matched_recipient_id,
             r.email AS current_email,
@@ -2910,13 +2928,15 @@ def _reserve_email_retry(cursor, candidate, run_id, reserved_at):
         """
         UPDATE reminder_log
         SET status = 'pending',
-            scheduler_run_id = %s
+            scheduler_run_id = %s,
+            recipient_snapshot = %s
         WHERE id = %s
             AND status = 'retrying'
             AND retry_count = %s
         """,
         (
             run_id,
+            candidate["current_email"].strip(),
             candidate["reminder_log_id"],
             candidate["retry_count"],
         ),
@@ -3319,10 +3339,11 @@ def run_email_scheduler(
             return None
 
         existing_cycles = _get_existing_email_reminder_statuses(cursor, due)
-        due = _filter_new_email_due_reminders(
+        due = _filter_email_due_reminders(
             due,
             existing_cycles,
             timezone_name,
+            local_now_naive,
         )
         missed_due = []
         email_catch_up_window_minutes = None
@@ -3561,7 +3582,19 @@ def run_email_scheduler(
                 "id": candidate["reminder_rule_id"],
                 "name": candidate["rule_name"],
             }
-            if candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
+            if _is_overdue_email_rule_on_expiry_date(
+                candidate,
+                {
+                    "interval_unit": candidate["interval_unit"],
+                    "interval_value": candidate["interval_value"],
+                },
+                local_now_naive,
+            ):
+                reason = (
+                    "Retry cancelled because this reminder is overdue on "
+                    "the item expiry date."
+                )
+            elif candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
                 reason = "Retry cancelled because the item renewal cycle changed."
             elif not candidate["rule_enabled"]:
                 reason = "The email reminder rule is disabled."
@@ -3571,16 +3604,13 @@ def run_email_scheduler(
                     email_template,
                     application_email_enabled,
                 )
-            original_email = candidate.get("recipient_snapshot")
             current_email = candidate.get("current_email")
             if reason is None and (
-                not isinstance(original_email, str)
-                or not isinstance(current_email, str)
-                or original_email.strip() != current_email.strip()
-                or not is_valid_email_address(original_email.strip())
+                not isinstance(current_email, str)
+                or not is_valid_email_address(current_email.strip())
             ):
                 reason = (
-                    "Retry cancelled because the original recipient email "
+                    "Retry cancelled because the current recipient email "
                     "is no longer available."
                 )
             message = _decode_email_message_snapshot(
@@ -3620,7 +3650,7 @@ def run_email_scheduler(
                 ),
                 "item": item,
                 "rule": rule,
-                "email_address": original_email.strip(),
+                "email_address": current_email.strip(),
                 "message_snapshot": candidate["message_snapshot"],
                 "message": message,
                 "timezone_name": candidate["timezone_snapshot"],

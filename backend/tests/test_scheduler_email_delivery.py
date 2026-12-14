@@ -304,10 +304,11 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now.replace(tzinfo=None),
             "America/New_York",
         )[3]
-        return scheduler_model._filter_new_email_due_reminders(
+        return scheduler_model._filter_email_due_reminders(
             due,
             {},
             "America/New_York",
+            now.replace(tzinfo=None),
         )
 
     def test_item_added_on_expiry_date_only_generates_expiry_day_rule(self):
@@ -322,6 +323,46 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         )
 
         self.assertEqual([rule["rule_code"] for _, rule in due], ["EXPIRY_DAY"])
+
+    def test_expiry_date_only_sends_expiry_rule_in_manual_and_automatic_runs(self):
+        item = dict(self.items[0])
+        item["expiry_date"] = datetime(2026, 12, 1, 9, 0)
+        self.templates["email"]["subject"] = (
+            "Subject: {reminder_interval}"
+        )
+        self.templates["email"]["body"] = "Reminder: {reminder_interval}"
+        rules = self.reminder_rules()
+        expiry_rule = next(
+            rule for rule in rules if rule["rule_code"] == "EXPIRY_DAY"
+        )
+        due = [
+            (item, rule)
+            for rule in rules
+            if scheduler_model._scheduled_datetime(
+                item["expiry_date"],
+                rule["interval_unit"],
+                rule["interval_value"],
+            ) <= self.now.replace(tzinfo=None)
+        ]
+
+        for run_type in ("manual", "automatic"):
+            with self.subTest(run_type=run_type):
+                result, cursor, _connection, send = self.run_email_scheduler(
+                    items=[item],
+                    due=due,
+                    run_type=run_type,
+                )
+
+                self.assertEqual(result["successfulNotifications"], 1)
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(
+                    [record["reminder_rule_id"] for record in cursor.records_created],
+                    [expiry_rule["id"]],
+                )
+                self.assertEqual(
+                    send.call_args.args[1],
+                    "Subject: On Expiry Date",
+                )
 
     def test_item_added_one_day_before_expiry_generates_one_day_rule(self):
         zone = ZoneInfo("America/New_York")
@@ -870,6 +911,19 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(item["email_recipient_email"], "recipient@example.com")
         self.assertEqual(item["email_recipient_id"], 19)
 
+        updated_cursor = RecipientSelectionCursor([{
+            "company_id": 3,
+            "item_record_id": 11,
+            "email_recipient_id": 19,
+            "email": "updated@example.com",
+            "email_recipient_status": "active",
+            "email_recipient_enabled": 1,
+            "email_recipient_employee_id": None,
+        }])
+        scheduler_model._attach_email_recipients(updated_cursor, [item])
+
+        self.assertEqual(item["email_recipient_email"], "updated@example.com")
+
     def test_existing_email_cycle_prevents_a_second_reservation(self):
         cursor = EmailFakeCursor(existing={
             "id": 42,
@@ -962,7 +1016,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.records_created[0]["status"], "skipped")
         send.assert_not_called()
 
-    def test_retry_uses_original_recipient_snapshot(self):
+    def test_retry_uses_current_recipient_email(self):
         existing = {
             "id": 42,
             "item_record_id": 11,
@@ -1004,6 +1058,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "company_name": "NextGen Solutions Corporation",
             "expiry_date": datetime(2026, 12, 1, 9, 0),
             "rule_name": "On Expiry Date",
+            "interval_unit": "days",
+            "interval_value": 0,
             "rule_enabled": 1,
             "current_email": "recipient@example.com",
             "recipient_status": "active",
@@ -1020,7 +1076,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0]["email"], "recipient@example.com")
         self.assertEqual(cursor.attempt_records[-1]["attempt_number"], 2)
 
-    def test_retry_cancels_when_recipient_email_changes(self):
+    def test_retry_uses_updated_recipient_email_without_using_old_address(self):
         existing = {
             "id": 42,
             "item_record_id": 11,
@@ -1055,6 +1111,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "company_name": "NextGen Solutions Corporation",
             "expiry_date": datetime(2026, 12, 1, 9, 0),
             "rule_name": "On Expiry Date",
+            "interval_unit": "days",
+            "interval_value": 0,
             "rule_enabled": 1,
             "current_email": "new-address@example.com",
             "recipient_status": "active",
@@ -1067,7 +1125,120 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             retry_candidates=[candidate],
         )
 
-        self.assertIn("original recipient email", result["skippedReminders"][0]["reason"])
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(send.call_args.args[0]["email"], "new-address@example.com")
+        self.assertEqual(existing["recipient_snapshot"], "new-address@example.com")
+        send.assert_called_once()
+
+    def test_existing_scheduled_reminder_uses_updated_recipient_email(self):
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "email",
+            "status": "scheduled",
+            "retry_count": 0,
+            "recipient_snapshot": "abc@gmail.com",
+            "attempt_records": [],
+        }
+        item = dict(self.items[0])
+        item["email_recipient_email"] = "def@gmail.com"
+
+        _result, _cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, self.rules[0])],
+            existing=existing,
+            run_type="manual",
+        )
+
+        self.assertEqual(send.call_args.args[0]["email"], "def@gmail.com")
+        self.assertEqual(existing["recipient_snapshot"], "def@gmail.com")
+        send.assert_called_once()
+
+    def test_pending_reminder_is_not_resent_to_stale_recipient_email(self):
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "email",
+            "status": "pending",
+            "retry_count": 0,
+            "recipient_snapshot": "abc@gmail.com",
+            "attempt_records": [{
+                "id": 920,
+                "reminder_log_id": 42,
+                "attempt_number": 1,
+                "status": "pending",
+            }],
+        }
+        item = dict(self.items[0])
+        item["email_recipient_email"] = "def@gmail.com"
+
+        _result, _cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, self.rules[0])],
+            existing=existing,
+            run_type="manual",
+        )
+
+        send.assert_not_called()
+        self.assertEqual(existing["recipient_snapshot"], "abc@gmail.com")
+
+    def test_overdue_email_retry_is_skipped_when_item_expires_today(self):
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "email",
+            "status": "retrying",
+            "retry_count": 1,
+            "recipient_snapshot": "recipient@example.com",
+        }
+        candidate = {
+            "reminder_log_id": 42,
+            "item_record_id": 11,
+            "employee_id": None,
+            "matched_recipient_id": 19,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "scheduled_date": date(2026, 11, 30),
+            "scheduled_time": time(9, 0),
+            "timezone_snapshot": "America/New_York",
+            "retry_count": 1,
+            "recipient_snapshot": "recipient@example.com",
+            "message_snapshot": json.dumps({
+                "subject": "Original subject",
+                "text_body": "Original body",
+            }),
+            "attempted_at": datetime(2026, 11, 30, 9, 0),
+            "current_cycle_id": "cycle-1",
+            "item_id": "CERT-11",
+            "item_name": "Certificate",
+            "company_id": 3,
+            "company_name": "NextGen Solutions Corporation",
+            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "rule_name": "1 Day Before",
+            "interval_unit": "days",
+            "interval_value": 1,
+            "rule_enabled": 1,
+            "current_email": "recipient@example.com",
+            "recipient_status": "active",
+            "recipient_email_enabled": 1,
+        }
+
+        result, _cursor, _connection, send = self.run_email_scheduler(
+            due=[],
+            existing=existing,
+            retry_candidates=[candidate],
+        )
+
+        self.assertIn(
+            "overdue on the item expiry date",
+            result["skippedReminders"][0]["reason"],
+        )
         self.assertEqual(existing["status"], "failed")
         send.assert_not_called()
 
@@ -1153,6 +1324,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "company_name": "NextGen Solutions Corporation",
             "expiry_date": datetime(2026, 12, 1, 9, 0),
             "rule_name": "On Expiry Date",
+            "interval_unit": "days",
+            "interval_value": 0,
             "rule_enabled": 1,
             "current_email": "recipient@example.com",
             "recipient_status": "active",
