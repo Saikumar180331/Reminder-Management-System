@@ -1,11 +1,9 @@
 import os
-import smtplib
-import socket
-import ssl
 import unittest
 from datetime import date
-from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
+
+import requests
 
 from models import email_service
 
@@ -16,22 +14,10 @@ class EmailServiceTests(unittest.TestCase):
             os.environ,
             {
                 "EMAIL_ENABLED": "false",
-                "COMPANY_1_ID": "101",
-                "COMPANY_1_SMTP_HOST": "",
-                "COMPANY_1_SMTP_PORT": "",
-                "COMPANY_1_SMTP_USERNAME": "",
-                "COMPANY_1_SMTP_PASSWORD": "",
-                "COMPANY_1_SMTP_SECURITY": "",
-                "COMPANY_1_EMAIL_FROM_ADDRESS": "",
-                "COMPANY_2_ID": "202",
-                "COMPANY_2_SMTP_HOST": "",
-                "COMPANY_2_SMTP_PORT": "",
-                "COMPANY_2_SMTP_USERNAME": "",
-                "COMPANY_2_SMTP_PASSWORD": "",
-                "COMPANY_2_SMTP_SECURITY": "",
-                "COMPANY_2_EMAIL_FROM_ADDRESS": "",
+                "BREVO_API_KEY": "",
                 "EMAIL_FROM_NAME": "",
-                "SMTP_TIMEOUT": "",
+                "EMAIL_FROM_ADDRESS": "",
+                "BREVO_API_TIMEOUT": "",
             },
         )
         self.environment.start()
@@ -43,32 +29,31 @@ class EmailServiceTests(unittest.TestCase):
             "email_addresses": ["recipient@example.com"],
             "status": "active",
             "email_enabled": True,
-            "company_id": 101,
+            "company_id": 1,
             **overrides,
         }
 
     @staticmethod
-    def configure_email(company_id=101, **overrides):
-        prefix = {101: "COMPANY_1", 202: "COMPANY_2"}.get(company_id)
-        if prefix is None:
-            raise ValueError("Tests must use a configured company ID.")
+    def configure_email(**overrides):
         settings = {
             "EMAIL_ENABLED": "true",
-            f"{prefix}_SMTP_HOST": (
-                f"{prefix.lower().replace('_', '')}.smtp.example.com"
-            ),
-            f"{prefix}_SMTP_PORT": "587",
-            f"{prefix}_SMTP_USERNAME": f"{prefix.lower()}-user",
-            f"{prefix}_SMTP_PASSWORD": f"{prefix.lower()}-test-password",
-            f"{prefix}_SMTP_SECURITY": "starttls",
-            f"{prefix}_EMAIL_FROM_ADDRESS": (
-                f"sender-{company_id}@example.com"
-            ),
+            "BREVO_API_KEY": "test-brevo-api-key",
             "EMAIL_FROM_NAME": "Reminder Management System",
-            "SMTP_TIMEOUT": "12",
+            "EMAIL_FROM_ADDRESS": "reminders123@gmail.com",
+            "BREVO_API_TIMEOUT": "20",
         }
         settings.update(overrides)
         os.environ.update(settings)
+
+    @staticmethod
+    def api_response(status_code, response_body=None, response_text=""):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = (
+            {} if response_body is None else response_body
+        )
+        response.text = response_text
+        return response
 
     def send(self, recipient=None, *, html_body=None):
         return email_service.send_email_message(
@@ -78,212 +63,98 @@ class EmailServiceTests(unittest.TestCase):
             html_body,
         )
 
-    @staticmethod
-    def ready_server(server):
-        server.has_extn.return_value = True
-        server.send_message.return_value = {}
-        return server
-
     def test_email_is_disabled_by_default(self):
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
+        with patch.object(email_service.requests, "post") as post:
             result = self.send()
 
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "email_disabled")
-        self.assertFalse(email_service.get_email_status(101)["enabled"])
-        self.assertFalse(email_service.is_email_delivery_configured(101))
-        smtp.assert_not_called()
+        self.assertFalse(email_service.get_email_status(1)["enabled"])
+        self.assertFalse(email_service.is_email_delivery_configured(1))
+        post.assert_not_called()
 
-    def test_missing_smtp_configuration_is_reported_without_connecting(self):
-        self.configure_email(COMPANY_1_SMTP_PASSWORD="")
-
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send()
-
-        self.assertEqual(result["error"]["code"], "configuration_error")
-        self.assertIn("COMPANY_1_SMTP_PASSWORD", result["error"]["detail"])
-        smtp.assert_not_called()
-
-    def test_invalid_smtp_port_security_and_sender_are_rejected(self):
-        cases = (
-            ({"COMPANY_1_SMTP_HOST": "smtp invalid"}, "COMPANY_1_SMTP_HOST"),
-            (
-                {"COMPANY_1_SMTP_HOST": "999.999.999.999"},
-                "COMPANY_1_SMTP_HOST",
-            ),
-            ({"COMPANY_1_SMTP_PORT": "70000"}, "COMPANY_1_SMTP_PORT"),
-            ({"COMPANY_1_SMTP_SECURITY": "plain"}, "COMPANY_1_SMTP_SECURITY"),
-            ({"COMPANY_1_SMTP_SECURITY": "ssl"}, "COMPANY_1_SMTP_SECURITY"),
-            (
-                {"COMPANY_1_EMAIL_FROM_ADDRESS": "not-an-email"},
-                "COMPANY_1_EMAIL_FROM_ADDRESS",
-            ),
-        )
-        for overrides, expected in cases:
-            with self.subTest(setting=expected):
-                self.configure_email(**overrides)
-                self.configure_email(company_id=202)
-                with patch.object(email_service.smtplib, "SMTP") as smtp:
-                    result = self.send()
-                self.assertEqual(result["error"]["code"], "configuration_error")
-                self.assertIn(expected, result["error"]["detail"])
-                self.assertFalse(email_service.is_email_delivery_configured(101))
-                smtp.assert_not_called()
-
-    def test_smtp_host_accepts_ipv4_and_ipv6_addresses(self):
-        for host in ("192.0.2.10", "2001:db8::10"):
-            with self.subTest(host=host):
-                self.configure_email(COMPANY_1_SMTP_HOST=host)
-                server = self.ready_server(MagicMock())
-                with patch.object(
-                    email_service.smtplib,
-                    "SMTP",
-                    return_value=server,
-                ) as smtp:
-                    result = self.send()
-
-                self.assertTrue(result["success"])
-                smtp.assert_called_once_with(host, 587, timeout=12)
-
-    def test_invalid_smtp_credentials_are_rejected_without_exposure(self):
-        cases = (
-            (
-                {"COMPANY_1_SMTP_USERNAME": " "},
-                "COMPANY_1_SMTP_USERNAME",
-            ),
-            (
-                {"COMPANY_1_SMTP_USERNAME": "user\nname"},
-                "COMPANY_1_SMTP_USERNAME",
-            ),
-            (
-                {"COMPANY_1_SMTP_PASSWORD": "  "},
-                "COMPANY_1_SMTP_PASSWORD",
-            ),
-            (
-                {"COMPANY_1_SMTP_PASSWORD": "private\npassword"},
-                "COMPANY_1_SMTP_PASSWORD",
-            ),
-        )
-        for overrides, expected in cases:
-            with self.subTest(setting=expected, value=overrides):
-                self.configure_email(**overrides)
-                with patch.object(email_service.smtplib, "SMTP") as smtp:
-                    result = self.send()
-                self.assertEqual(
-                    result["error"]["code"],
-                    "configuration_error",
-                )
-                self.assertIn(expected, result["error"]["detail"])
-                self.assertNotIn("private", repr(result))
-                smtp.assert_not_called()
-
-    def test_invalid_smtp_timeout_is_rejected_without_connecting(self):
-        for timeout in ("0", "301", "999999999999999999999999999999999"):
-            with self.subTest(timeout=timeout):
-                self.configure_email(SMTP_TIMEOUT=timeout)
-                with patch.object(email_service.smtplib, "SMTP") as smtp:
-                    result = self.send()
-                self.assertEqual(
-                    result["error"]["code"],
-                    "configuration_error",
-                )
-                self.assertIn("SMTP_TIMEOUT", result["error"]["detail"])
-                smtp.assert_not_called()
-
-    def test_company_ids_map_to_distinct_smtp_configurations(self):
-        cases = (
-            (101, "COMPANY_1", "company1.smtp.example.com"),
-            (202, "COMPANY_2", "company2.smtp.example.com"),
-        )
-        for company_id, prefix, host in cases:
+    def test_one_brevo_account_supports_the_three_explicit_company_ids(self):
+        for company_id in (1, 2, 3):
             with self.subTest(company_id=company_id):
-                self.configure_email(company_id=company_id)
-                server = self.ready_server(MagicMock())
+                self.configure_email()
+                response = self.api_response(
+                    201,
+                    {"messageId": f"brevo-id-{company_id}"},
+                )
                 with patch.object(
-                    email_service.smtplib,
-                    "SMTP",
-                    return_value=server,
-                ) as smtp:
+                    email_service.requests,
+                    "post",
+                    return_value=response,
+                ) as post:
                     result = self.send(self.recipient(company_id=company_id))
 
                 self.assertTrue(result["success"])
-                smtp.assert_called_once_with(host, 587, timeout=12)
-                server.login.assert_called_once_with(
-                    f"{prefix.lower()}-user",
-                    f"{prefix.lower()}-test-password",
+                self.assertEqual(result["delivered_addresses"], [
+                    "recipient@example.com",
+                ])
+                post.assert_called_once()
+                self.assertEqual(
+                    post.call_args.args[0],
+                    email_service.BREVO_API_URL,
                 )
                 self.assertEqual(
-                    server.send_message.call_args.args[0]["From"],
-                    f"Reminder Management System <sender-{company_id}@example.com>",
+                    post.call_args.kwargs["headers"]["api-key"],
+                    "test-brevo-api-key",
+                )
+                self.assertEqual(
+                    post.call_args.kwargs["json"]["sender"],
+                    {
+                        "name": "Reminder Management System",
+                        "email": "reminders123@gmail.com",
+                    },
                 )
 
-    def test_missing_company_one_smtp_never_falls_back_to_company_two(self):
-        self.configure_email(company_id=202)
-
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send(self.recipient(company_id=101))
-
-        self.assertEqual(result["error"]["code"], "configuration_error")
-        self.assertIn("COMPANY_1_SMTP_HOST", result["error"]["detail"])
-        smtp.assert_not_called()
-
-    def test_missing_company_two_smtp_never_falls_back_to_company_one(self):
-        self.configure_email(company_id=101)
-
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send(self.recipient(company_id=202))
-
-        self.assertEqual(result["error"]["code"], "configuration_error")
-        self.assertIn("COMPANY_2_SMTP_HOST", result["error"]["detail"])
-        smtp.assert_not_called()
-
-    def test_invalid_company_two_settings_do_not_use_company_one(self):
-        self.configure_email(
-            company_id=101,
-        )
-        self.configure_email(
-            company_id=202,
-            COMPANY_2_SMTP_SECURITY="ssl",
-        )
-
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send(self.recipient(company_id=202))
-
-        self.assertEqual(result["error"]["code"], "configuration_error")
-        self.assertIn("COMPANY_2_SMTP_SECURITY", result["error"]["detail"])
-        smtp.assert_not_called()
-
-    def test_unmapped_third_company_is_rejected_without_fallback(self):
+    def test_unsupported_company_ids_fail_closed(self):
         self.configure_email()
+        for company_id in (0, 4, True, None):
+            with self.subTest(company_id=company_id):
+                with patch.object(email_service.requests, "post") as post:
+                    result = self.send(self.recipient(company_id=company_id))
 
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send(self.recipient(company_id=303))
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error"]["code"], "configuration_error")
+                self.assertIn("company ID", result["error"]["detail"])
+                post.assert_not_called()
 
-        self.assertEqual(result["error"]["code"], "configuration_error")
-        self.assertNotIn("SMTP_PASSWORD", result["error"]["detail"])
-        smtp.assert_not_called()
+    def test_missing_api_key_is_rejected_without_request(self):
+        self.configure_email(BREVO_API_KEY="")
 
-    def test_duplicate_company_id_mappings_are_rejected(self):
-        self.configure_email()
-        os.environ["COMPANY_2_ID"] = "101"
-
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send(self.recipient(company_id=101))
-
-        self.assertEqual(result["error"]["code"], "configuration_error")
-        self.assertIn("must be different", result["error"]["detail"])
-        smtp.assert_not_called()
-
-    def test_expected_smtp_slot_mismatch_blocks_connection(self):
-        self.configure_email()
-
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
-            result = self.send(
-                self.recipient(smtp_config_prefix="COMPANY_2")
-            )
+        with patch.object(email_service.requests, "post") as post:
+            result = self.send()
 
         self.assertEqual(result["error"]["code"], "configuration_error")
-        smtp.assert_not_called()
+        self.assertIn("BREVO_API_KEY", result["error"]["detail"])
+        post.assert_not_called()
+
+    def test_invalid_api_key_is_rejected_without_exposure(self):
+        self.configure_email(BREVO_API_KEY="invalid key\nvalue")
+
+        with patch.object(email_service.requests, "post") as post:
+            result = self.send()
+
+        self.assertEqual(result["error"]["code"], "configuration_error")
+        self.assertIn("BREVO_API_KEY", result["error"]["detail"])
+        self.assertNotIn("invalid key", repr(result))
+        post.assert_not_called()
+
+    def test_missing_or_invalid_sender_configuration_is_rejected(self):
+        for sender in ("", "not-an-email", "sender@example.com\nBcc:x@y.com"):
+            with self.subTest(sender=sender):
+                self.configure_email(EMAIL_FROM_ADDRESS=sender)
+                with patch.object(email_service.requests, "post") as post:
+                    result = self.send()
+
+                self.assertEqual(
+                    result["error"]["code"],
+                    "configuration_error",
+                )
+                self.assertIn("EMAIL_FROM_ADDRESS", result["error"]["detail"])
+                post.assert_not_called()
 
     def test_invalid_boolean_configuration_is_rejected(self):
         self.configure_email(EMAIL_ENABLED="sometimes")
@@ -293,200 +164,216 @@ class EmailServiceTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "configuration_error")
         self.assertIn("EMAIL_ENABLED", result["error"]["detail"])
 
-    def test_selected_addresses_are_sent_separately_over_starttls(self):
-        self.configure_email()
-        server = self.ready_server(MagicMock())
-        with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
-        ) as smtp, patch.object(email_service.ssl, "create_default_context") as context:
-            result = self.send(
-                self.recipient(
-                    email_addresses=[
-                        "one@example.com",
-                        "two@example.com",
-                        "ONE@example.com",
-                    ]
-                ),
-                html_body="<p>HTML reminder</p>",
-            )
+    def test_invalid_brevo_timeout_is_rejected_without_request(self):
+        for timeout in ("not-a-number", "0", "301", "99999999999999999999"):
+            with self.subTest(timeout=timeout):
+                self.configure_email(BREVO_API_TIMEOUT=timeout)
+                with patch.object(email_service.requests, "post") as post:
+                    result = self.send()
 
-        self.assertTrue(result["success"])
-        self.assertIsNone(result["provider_message_id"])
-        self.assertEqual(
-            result["delivered_addresses"],
-            ["one@example.com", "two@example.com"],
-        )
-        self.assertEqual(result["failed_addresses"], [])
-        smtp.assert_called_once_with(
-            "company1.smtp.example.com",
-            587,
-            timeout=12,
-        )
-        server.starttls.assert_called_once_with(context=context.return_value)
-        self.assertEqual(server.send_message.call_count, 2)
-        first_message, second_message = [
-            call.args[0] for call in server.send_message.call_args_list
-        ]
-        self.assertIsInstance(first_message, EmailMessage)
-        self.assertEqual(first_message["To"], "one@example.com")
-        self.assertEqual(second_message["To"], "two@example.com")
-        self.assertEqual(
-            server.send_message.call_args_list[0].kwargs["to_addrs"],
-            ["one@example.com"],
-        )
-        self.assertEqual(
-            server.send_message.call_args_list[1].kwargs["to_addrs"],
-            ["two@example.com"],
-        )
-        self.assertEqual(first_message.get_body(("plain",)).get_content().strip(),
-                         "Plain reminder text")
-        self.assertEqual(
-            first_message.get_body(("html",)).get_content().strip(),
-            "<p>HTML reminder</p>",
-        )
-        server.quit.assert_called_once()
-        server.close.assert_called_once()
-
-    def test_implicit_tls_uses_ssl_connection_without_starttls(self):
-        self.configure_email(COMPANY_1_SMTP_SECURITY="implicit_tls")
-        server = self.ready_server(MagicMock())
-        with patch.object(
-            email_service.smtplib,
-            "SMTP_SSL",
-            return_value=server,
-        ) as smtp_ssl, patch.object(email_service.ssl, "create_default_context") as context:
-            result = self.send()
-
-        self.assertTrue(result["success"])
-        smtp_ssl.assert_called_once_with(
-            "company1.smtp.example.com",
-            587,
-            timeout=12,
-            context=context.return_value,
-        )
-        server.starttls.assert_not_called()
-        server.login.assert_called_once_with(
-            "company_1-user",
-            "company_1-test-password",
-        )
-
-    def test_starttls_refuses_insecure_server_without_authentication(self):
-        self.configure_email()
-        server = self.ready_server(MagicMock())
-        server.has_extn.return_value = False
-
-        with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
-        ):
-            result = self.send()
-
-        self.assertEqual(result["error"]["code"], "tls_error")
-        server.starttls.assert_not_called()
-        server.login.assert_not_called()
-        server.send_message.assert_not_called()
-
-    def test_missing_or_invalid_selected_addresses_are_rejected_without_fallback(self):
-        self.configure_email()
-        for recipient in (
-            {"email": "legacy@example.com", "status": "active", "email_enabled": True},
-            self.recipient(email_addresses=[]),
-            self.recipient(email_addresses=["not-an-email"]),
-        ):
-            with self.subTest(recipient=recipient), patch.object(
-                email_service.smtplib,
-                "SMTP",
-            ) as smtp:
-                result = self.send(recipient)
-                self.assertIn(
+                self.assertEqual(
                     result["error"]["code"],
-                    {"recipient_email_missing", "recipient_email_invalid"},
+                    "configuration_error",
                 )
-                smtp.assert_not_called()
+                self.assertIn("BREVO_API_TIMEOUT", result["error"]["detail"])
+                post.assert_not_called()
 
-    def test_inactive_or_disabled_recipient_is_not_sent(self):
-        self.configure_email()
-        for recipient in (
-            self.recipient(status="inactive"),
-            self.recipient(email_enabled=False),
-        ):
-            with self.subTest(recipient=recipient), patch.object(
-                email_service.smtplib,
-                "SMTP",
-            ) as smtp:
-                result = self.send(recipient)
-                self.assertIn(
-                    result["error"]["code"],
-                    {"recipient_inactive", "recipient_email_disabled"},
-                )
-                smtp.assert_not_called()
-
-    def test_authentication_and_network_failures_are_safe(self):
+    def test_missing_and_invalid_recipient_addresses_are_rejected(self):
         self.configure_email()
         cases = (
             (
-                smtplib.SMTPAuthenticationError(535, b"private credential"),
-                "provider_authentication_failed",
-                "SMTP authentication failed.",
+                {
+                    "email": "legacy@example.com",
+                    "status": "active",
+                    "email_enabled": True,
+                    "company_id": 1,
+                },
+                "recipient_email_missing",
+            ),
+            (self.recipient(email_addresses=[]), "recipient_email_missing"),
+            (
+                self.recipient(email_addresses=["not-an-email"]),
+                "recipient_email_invalid",
             ),
             (
-                socket.timeout("private host and credentials"),
-                "timeout",
-                "The SMTP server connection timed out.",
-            ),
-            (
-                ssl.SSLError("private certificate details"),
-                "tls_error",
-                "A secure connection to the SMTP server failed.",
+                self.recipient(email_addresses=[
+                    "valid@example.com",
+                    "not-an-email",
+                ]),
+                "recipient_email_invalid",
             ),
         )
-        for exception, expected_code, safe_detail in cases:
-            with self.subTest(code=expected_code), patch.object(
-                email_service.smtplib,
-                "SMTP",
-                side_effect=exception,
-            ), self.assertLogs("models.email_service", level="WARNING") as logs:
-                result = self.send()
-            self.assertEqual(result["error"]["code"], expected_code)
-            self.assertEqual(result["error"]["detail"], safe_detail)
-            self.assertNotIn("private", repr(result) + "\n".join(logs.output))
+        for recipient, expected in cases:
+            with self.subTest(expected=expected), patch.object(
+                email_service.requests,
+                "post",
+            ) as post:
+                result = self.send(recipient)
 
-    def test_temporary_smtp_response_is_retryable_provider_failure(self):
+                self.assertEqual(result["error"]["code"], expected)
+                post.assert_not_called()
+
+    def test_inactive_or_disabled_recipient_is_not_sent(self):
         self.configure_email()
-        server = self.ready_server(MagicMock())
-        server.send_message.side_effect = smtplib.SMTPDataError(
-            451,
-            b"private server response",
-        )
+        for recipient, expected in (
+            (self.recipient(status="inactive"), "recipient_inactive"),
+            (
+                self.recipient(email_enabled=False),
+                "recipient_email_disabled",
+            ),
+        ):
+            with self.subTest(expected=expected), patch.object(
+                email_service.requests,
+                "post",
+            ) as post:
+                result = self.send(recipient)
+
+                self.assertEqual(result["error"]["code"], expected)
+                post.assert_not_called()
+
+    def test_successful_brevo_submission_uses_verified_sender_and_api_contract(self):
+        self.configure_email()
+        response = self.api_response(201, {"messageId": "<brevo-message-id>"})
 
         with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
+            email_service.requests,
+            "post",
+            return_value=response,
+        ) as post:
+            result = self.send()
+
+        self.assertEqual(
+            result,
+            {
+                "success": True,
+                "error": None,
+                "provider_message_id": "<brevo-message-id>",
+                "channel": "email",
+                "delivered_addresses": ["recipient@example.com"],
+                "failed_addresses": [],
+                "retryable_failed_addresses": [],
+            },
+        )
+        post.assert_called_once_with(
+            email_service.BREVO_API_URL,
+            headers={
+                "api-key": "test-brevo-api-key",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={
+                "sender": {
+                    "name": "Reminder Management System",
+                    "email": "reminders123@gmail.com",
+                },
+                "to": [{"email": "recipient@example.com"}],
+                "subject": "Reminder",
+                "textContent": "Plain reminder text",
+            },
+            timeout=20,
+            allow_redirects=False,
+        )
+
+    def test_successful_submission_accepts_optional_message_id(self):
+        self.configure_email()
+
+        with patch.object(
+            email_service.requests,
+            "post",
+            return_value=self.api_response(201),
         ):
             result = self.send()
 
-        self.assertEqual(result["error"]["code"], "provider_unavailable")
+        self.assertTrue(result["success"])
+        self.assertIsNone(result["provider_message_id"])
+        self.assertEqual(result["delivered_addresses"], ["recipient@example.com"])
+
+    def test_accepted_202_response_is_not_retried(self):
+        self.configure_email()
+
+        with patch.object(
+            email_service.requests,
+            "post",
+            return_value=self.api_response(202),
+        ):
+            result = self.send()
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["delivered_addresses"], ["recipient@example.com"])
+
+    def test_unexpected_success_status_fails_closed(self):
+        self.configure_email()
+
+        with patch.object(
+            email_service.requests,
+            "post",
+            return_value=self.api_response(200),
+        ):
+            result = self.send()
+
+        self.assertFalse(result["success"])
+        self.assertEqual(
+            result["error"]["code"],
+            "delivery_outcome_unavailable",
+        )
         self.assertEqual(result["delivered_addresses"], [])
         self.assertEqual(result["failed_addresses"], ["recipient@example.com"])
-        self.assertNotIn("private", repr(result))
 
-    def test_partial_smtp_acceptance_reports_only_unaccepted_addresses(self):
+    def test_html_content_is_included_alongside_plain_text(self):
         self.configure_email()
-        server = self.ready_server(MagicMock())
-        server.send_message.side_effect = [
-            {},
-            smtplib.SMTPDataError(451, b"private server response"),
+
+        with patch.object(
+            email_service.requests,
+            "post",
+            return_value=self.api_response(201),
+        ) as post:
+            result = self.send(html_body="<p>HTML reminder</p>")
+
+        self.assertTrue(result["success"])
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["textContent"], "Plain reminder text")
+        self.assertEqual(payload["htmlContent"], "<p>HTML reminder</p>")
+
+    def test_api_statuses_map_to_safe_error_categories(self):
+        self.configure_email()
+        cases = (
+            (400, "provider_bad_request"),
+            (401, "provider_authentication_failed"),
+            (403, "provider_authentication_failed"),
+            (408, "timeout"),
+            (429, "rate_limited"),
+            (503, "provider_unavailable"),
+            (302, "provider_error"),
+        )
+        for status_code, expected in cases:
+            with self.subTest(status_code=status_code), patch.object(
+                email_service.requests,
+                "post",
+                return_value=self.api_response(
+                    status_code,
+                    response_text="private API key and response body",
+                ),
+            ):
+                result = self.send()
+
+                self.assertEqual(result["error"]["code"], expected)
+                self.assertNotIn("private", repr(result))
+                self.assertEqual(result["failed_addresses"], [
+                    "recipient@example.com",
+                ])
+
+    def test_partial_recipient_success_is_reported_per_address(self):
+        self.configure_email()
+        responses = [
+            self.api_response(201, {"messageId": "accepted-id"}),
+            self.api_response(503, response_text="private response"),
         ]
 
         with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
-        ):
+            email_service.requests,
+            "post",
+            side_effect=responses,
+        ) as post:
             result = self.send(self.recipient(email_addresses=[
                 "first@example.com",
                 "second@example.com",
@@ -496,117 +383,136 @@ class EmailServiceTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "provider_unavailable")
         self.assertEqual(result["delivered_addresses"], ["first@example.com"])
         self.assertEqual(result["failed_addresses"], ["second@example.com"])
-        self.assertNotIn("private", repr(result))
+        self.assertEqual(
+            result["retryable_failed_addresses"],
+            ["second@example.com"],
+        )
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(
+            [call.kwargs["json"]["to"] for call in post.call_args_list],
+            [
+                [{"email": "first@example.com"}],
+                [{"email": "second@example.com"}],
+            ],
+        )
 
-    def test_permanent_recipient_refusal_is_safe(self):
+    def test_mixed_failures_mark_only_temporary_address_retryable(self):
         self.configure_email()
-        server = self.ready_server(MagicMock())
-        server.send_message.side_effect = smtplib.SMTPRecipientsRefused({
-            "recipient@example.com": (550, b"private server response"),
-        })
-
-        with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
-        ):
-            result = self.send()
-
-        self.assertEqual(result["error"]["code"], "recipient_rejected")
-        self.assertEqual(result["delivered_addresses"], [])
-        self.assertEqual(result["failed_addresses"], ["recipient@example.com"])
-        self.assertNotIn("private", repr(result))
-
-    def test_refused_recipient_does_not_stop_later_addresses(self):
-        self.configure_email()
-        server = self.ready_server(MagicMock())
-        server.send_message.side_effect = [
-            smtplib.SMTPRecipientsRefused({
-                "first@example.com": (550, b"private server response"),
-            }),
-            {},
+        responses = [
+            self.api_response(429),
+            self.api_response(400),
         ]
 
         with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
+            email_service.requests,
+            "post",
+            side_effect=responses,
         ):
             result = self.send(self.recipient(email_addresses=[
                 "first@example.com",
                 "second@example.com",
             ]))
 
-        self.assertFalse(result["success"])
-        self.assertEqual(result["delivered_addresses"], ["second@example.com"])
-        self.assertEqual(result["failed_addresses"], ["first@example.com"])
-        self.assertEqual(server.send_message.call_count, 2)
-
-    def test_quit_failure_does_not_hide_delivery_result_or_skip_close(self):
-        self.configure_email()
-        server = self.ready_server(MagicMock())
-        server.quit.side_effect = smtplib.SMTPServerDisconnected(
-            "private server response"
+        self.assertEqual(result["error"]["code"], "rate_limited")
+        self.assertEqual(result["failed_addresses"], [
+            "first@example.com",
+            "second@example.com",
+        ])
+        self.assertEqual(
+            result["retryable_failed_addresses"],
+            ["first@example.com"],
         )
-        server.close.side_effect = OSError("private socket details")
 
-        with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
-        ), self.assertLogs("models.email_service", level="DEBUG") as logs:
+    def test_connect_timeout_is_retryable_but_read_timeout_is_ambiguous(self):
+        self.configure_email()
+        cases = (
+            (requests.ConnectTimeout("private key"), "timeout"),
+            (
+                requests.ReadTimeout("private key"),
+                "delivery_outcome_unavailable",
+            ),
+            (
+                requests.ConnectionError("private key"),
+                "delivery_outcome_unavailable",
+            ),
+        )
+        for exception, expected in cases:
+            with self.subTest(expected=expected), patch.object(
+                email_service.requests,
+                "post",
+                side_effect=exception,
+            ), self.assertLogs("models.email_service", level="WARNING") as logs:
+                result = self.send()
+
+                self.assertEqual(result["error"]["code"], expected)
+                self.assertNotIn("private key", repr(result))
+                self.assertNotIn("private key", "\n".join(logs.output))
+
+    def test_api_key_is_never_returned_or_logged(self):
+        self.configure_email()
+        response = self.api_response(
+            400,
+            response_text="test-brevo-api-key recipient@example.com",
+        )
+
+        with (
+            patch.object(
+                email_service.requests,
+                "post",
+                return_value=response,
+            ),
+            self.assertLogs("models.email_service", level="WARNING") as logs,
+        ):
             result = self.send()
 
-        self.assertTrue(result["success"])
-        self.assertNotIn("private", "\n".join(logs.output))
-        server.close.assert_called_once()
+        status = email_service.get_email_status(1)
+        config_repr = repr(email_service.get_email_configuration(1))
+        self.assertTrue(status["api_key_configured"])
+        self.assertNotIn("test-brevo-api-key", repr(status))
+        self.assertNotIn("test-brevo-api-key", config_repr)
+        self.assertNotIn("test-brevo-api-key", repr(result))
+        self.assertNotIn("test-brevo-api-key", "\n".join(logs.output))
+        self.assertNotIn(response.text, repr(result))
 
     def test_employee_email_is_never_used_as_a_fallback(self):
         self.configure_email()
-        with patch.object(email_service.smtplib, "SMTP") as smtp:
+
+        with patch.object(email_service.requests, "post") as post:
             result = self.send({
                 "employee_email": "employee@example.com",
                 "status": "active",
                 "email_enabled": True,
+                "company_id": 1,
             })
 
         self.assertEqual(result["error"]["code"], "recipient_email_missing")
-        smtp.assert_not_called()
+        post.assert_not_called()
 
-    def test_configuration_status_does_not_expose_smtp_password(self):
+    def test_test_email_uses_company_id_and_explicit_address(self):
         self.configure_email()
 
-        status = email_service.get_email_status(101)
-        configuration_repr = repr(email_service.get_email_configuration(101))
-
-        self.assertTrue(email_service.is_email_delivery_configured(101))
-        self.assertTrue(status["smtp_password_configured"])
-        self.assertNotIn("company_1-test-password", repr(status))
-        self.assertNotIn("company_1-test-password", configuration_repr)
-
-    def test_test_email_uses_selected_address_shape(self):
-        self.configure_email()
-        server = self.ready_server(MagicMock())
         with patch.object(
-            email_service.smtplib,
-            "SMTP",
-            return_value=server,
-        ):
+            email_service.requests,
+            "post",
+            return_value=self.api_response(201),
+        ) as post:
             result = email_service.send_email_test_message(
                 "test@example.com",
-                101,
+                3,
             )
 
         self.assertTrue(result["success"])
-        message = server.send_message.call_args.args[0]
-        self.assertEqual(message["To"], "test@example.com")
         self.assertEqual(
-            message["Subject"],
+            post.call_args.kwargs["json"]["to"],
+            [{"email": "test@example.com"}],
+        )
+        self.assertEqual(
+            post.call_args.kwargs["json"]["subject"],
             "Reminder Management System - Email Test",
         )
         self.assertIn(
             "one-time test email",
-            message.get_body(("plain",)).get_content(),
+            post.call_args.kwargs["json"]["textContent"],
         )
 
     def test_reminder_format_uses_required_fields_and_omits_employee_details(self):
@@ -715,7 +621,10 @@ class EmailServiceTests(unittest.TestCase):
 
                 self.assertEqual(plain_text, f"Reminder: {expected}")
                 self.assertIn(expected, html_body)
-                self.assertNotIn("{reminder_interval}", plain_text + html_body)
+                self.assertNotIn(
+                    "{reminder_interval}",
+                    plain_text + html_body,
+                )
 
     def test_missing_reminder_interval_never_leaves_its_placeholder(self):
         plain_text, html_body = email_service.format_email_reminder(

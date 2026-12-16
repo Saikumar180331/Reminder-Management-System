@@ -235,7 +235,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         send_result=None,
         run_type="automatic",
         now=None,
-        current_smtp_prefix="COMPANY_1",
     ):
         cursor = EmailFakeCursor(
             app_email_enabled=app_email_enabled,
@@ -250,15 +249,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             patch.object(
                 scheduler_model,
                 "get_email_configuration",
-                return_value=SimpleNamespace(
-                    enabled=True,
-                    smtp_prefix=current_smtp_prefix,
-                ),
-            ),
-            patch.object(
-                scheduler_model,
-                "get_company_smtp_prefix",
-                return_value=current_smtp_prefix,
+                return_value=SimpleNamespace(enabled=True),
             ),
             patch.object(
                 scheduler_model,
@@ -293,7 +284,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 else {
                     "success": True,
                     "error": None,
-                    "provider_message_id": "smtp-message-id",
+                    "provider_message_id": "brevo-message-id",
                     "channel": "email",
                     "delivered_addresses": recipient["email_addresses"],
                     "failed_addresses": [],
@@ -313,7 +304,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         pending_email_addresses,
         *,
         send_result=None,
-        current_smtp_prefix="COMPANY_1",
+        snapshot_company_id=3,
     ):
         existing = {
             "id": 42,
@@ -330,8 +321,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         }
         if pending_email_addresses is not None:
             snapshot["pending_email_addresses"] = pending_email_addresses
-            snapshot["company_id"] = 3
-            snapshot["smtp_config_prefix"] = "COMPANY_1"
+            snapshot["company_id"] = snapshot_company_id
         candidate = {
             "reminder_log_id": 42,
             "item_record_id": 11,
@@ -364,7 +354,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             existing=existing,
             retry_candidates=[candidate],
             send_result=send_result,
-            current_smtp_prefix=current_smtp_prefix,
         ) + (existing,)
 
     @staticmethod
@@ -596,15 +585,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             patch.object(
                 scheduler_model,
                 "get_email_configuration",
-                return_value=SimpleNamespace(
-                    enabled=True,
-                    smtp_prefix="COMPANY_1",
-                ),
-            ),
-            patch.object(
-                scheduler_model,
-                "get_company_smtp_prefix",
-                return_value="COMPANY_1",
+                return_value=SimpleNamespace(enabled=True),
             ),
             patch.object(
                 scheduler_model,
@@ -635,7 +616,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 ) or {
                     "success": True,
                     "error": None,
-                    "provider_message_id": "smtp-message-id",
+                    "provider_message_id": "brevo-message-id",
                     "channel": "email",
                     "delivered_addresses": ["recipient@example.com"],
                     "failed_addresses": [],
@@ -659,7 +640,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.attempt_records[0]["status"], "sent")
         self.assertEqual(
             cursor.attempt_records[0]["provider_message_id"],
-            "smtp-message-id",
+            "brevo-message-id",
         )
         send.assert_called_once()
 
@@ -681,10 +662,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             ["recipient@example.com", "accounts@example.com"],
         )
         self.assertEqual(send.call_args.args[0]["company_id"], 3)
-        self.assertEqual(
-            send.call_args.args[0]["smtp_config_prefix"],
-            "COMPANY_1",
-        )
         send.assert_called_once()
 
     def test_partial_delivery_retry_targets_only_addresses_not_accepted(self):
@@ -700,7 +677,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "success": False,
                 "error": {
                     "code": "provider_unavailable",
-                    "detail": "Temporary SMTP failure.",
+                    "detail": "Temporary Brevo failure.",
                 },
                 "provider_message_id": None,
                 "channel": "email",
@@ -720,7 +697,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             cursor.records_created[0]["message_snapshot"]
         )
         self.assertEqual(message_snapshot["company_id"], 3)
-        self.assertEqual(message_snapshot["smtp_config_prefix"], "COMPANY_1")
         self.assertEqual(
             cursor.records_created[0]["recipient_snapshot"],
             "accounts@example.com",
@@ -787,6 +763,37 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(
             retry_send.call_args.args[0]["email_addresses"],
             ["accounts@example.com"],
+        )
+
+    def test_mixed_permanent_and_temporary_failures_retry_only_temporary(self):
+        item = dict(self.items[0])
+        item["email_recipient_addresses"] = [
+            "temporary@example.com",
+            "permanent@example.com",
+        ]
+        result, cursor, _connection, _send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, self.rules[0])],
+            send_result={
+                "success": False,
+                "error": {"code": "rate_limited"},
+                "channel": "email",
+                "delivered_addresses": [],
+                "failed_addresses": [
+                    "temporary@example.com",
+                    "permanent@example.com",
+                ],
+                "retryable_failed_addresses": ["temporary@example.com"],
+            },
+        )
+
+        self.assertEqual(result["retryScheduled"], 1)
+        snapshot = json.loads(
+            cursor.records_created[0]["message_snapshot"]
+        )
+        self.assertEqual(
+            snapshot["pending_email_addresses"],
+            ["temporary@example.com"],
         )
 
     def test_empty_failed_list_never_retries_confirmed_success(self):
@@ -876,7 +883,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(existing["status"], "failed")
         send.assert_not_called()
 
-    def test_all_active_pending_addresses_are_passed_to_smtp(self):
+    def test_all_active_pending_addresses_are_passed_to_brevo(self):
         result, _cursor, _connection, send, _existing = self.run_email_retry(
             [
                 "recipient@example.com",
@@ -892,21 +899,17 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             ["accounts@example.com", "hr@example.com"],
         )
         self.assertEqual(send.call_args.args[0]["company_id"], 3)
-        self.assertEqual(
-            send.call_args.args[0]["smtp_config_prefix"],
-            "COMPANY_1",
-        )
 
-    def test_retry_does_not_switch_smtp_slot_when_mapping_changes(self):
+    def test_retry_is_cancelled_if_reminder_company_changes(self):
         result, _cursor, _connection, send, existing = self.run_email_retry(
             ["recipient@example.com"],
             ["recipient@example.com"],
-            current_smtp_prefix="COMPANY_2",
+            snapshot_company_id=2,
         )
 
         self.assertEqual(result["successfulNotifications"], 0)
         self.assertIn(
-            "SMTP mapping changed",
+            "reminder company changed",
             result["skippedReminders"][0]["reason"],
         )
         self.assertEqual(existing["status"], "retrying")
@@ -965,6 +968,17 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                     "recipient@example.com",
                     "accounts@example.com",
                 ],
+            },
+            {
+                "success": False,
+                "error": {"code": "timeout"},
+                "channel": "email",
+                "delivered_addresses": [],
+                "failed_addresses": [
+                    "recipient@example.com",
+                    "accounts@example.com",
+                ],
+                "retryable_failed_addresses": ["unselected@example.com"],
             },
         )
         for delivery in cases:
@@ -1092,7 +1106,10 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             )
 
         self.assertEqual(cursor.records_created[0]["status"], "skipped")
-        self.assertIn("SMTP configuration", result["skippedReminders"][0]["reason"])
+        self.assertIn(
+            "Brevo email configuration",
+            result["skippedReminders"][0]["reason"],
+        )
         self.assertFalse(cursor.attempt_records)
         send.assert_not_called()
 
@@ -1527,13 +1544,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "get_email_configuration",
                 return_value=SimpleNamespace(
                     enabled=True,
-                    smtp_prefix="COMPANY_1",
                 ),
-            ),
-            patch.object(
-                scheduler_model,
-                "get_company_smtp_prefix",
-                return_value="COMPANY_1",
             ),
             patch.object(
                 scheduler_model,
@@ -1602,7 +1613,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "text_body": "Original body",
                 "pending_email_addresses": ["recipient@example.com"],
                 "company_id": 3,
-                "smtp_config_prefix": "COMPANY_1",
             }),
             "attempted_at": datetime(2026, 12, 1, 8, 50),
             "current_cycle_id": "cycle-1",
@@ -1661,7 +1671,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "text_body": "Original body",
                 "pending_email_addresses": ["new-address@example.com"],
                 "company_id": 3,
-                "smtp_config_prefix": "COMPANY_1",
             }),
             "attempted_at": datetime(2026, 12, 1, 8, 50),
             "current_cycle_id": "cycle-1",
@@ -1782,7 +1791,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "text_body": "Original body",
                 "pending_email_addresses": ["recipient@example.com"],
                 "company_id": 3,
-                "smtp_config_prefix": "COMPANY_1",
             }),
             "attempted_at": datetime(2026, 11, 30, 9, 0),
             "current_cycle_id": "cycle-1",
@@ -1857,9 +1865,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 self.assertEqual(
                     cursor.attempt_records[0]["error_message"],
                     (
-                        "The SMTP server is temporarily rate limited."
+                        "The Brevo rate limit was exceeded."
                         if error_code == "rate_limited"
-                        else "The SMTP server is temporarily unavailable."
+                        else "Brevo is temporarily unavailable."
                     ),
                 )
                 send.assert_called_once()
@@ -1892,7 +1900,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "text_body": "Original body",
                 "pending_email_addresses": ["recipient@example.com"],
                 "company_id": 3,
-                "smtp_config_prefix": "COMPANY_1",
             }),
             "attempted_at": datetime(2026, 12, 1, 8, 50),
             "current_cycle_id": "new-cycle",

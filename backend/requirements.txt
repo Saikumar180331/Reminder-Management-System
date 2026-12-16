@@ -5,6 +5,7 @@ APScheduler>=3.10,<4
 bcrypt>=4.2,<6
 mysql-connector-python>=9,<27
 python-dotenv>=1,<2
+requests>=2.32,<3
 slack_sdk>=3.27,<4
 tzdata>=2024.1,<2027
 waitress>=3,<4

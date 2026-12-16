@@ -12,7 +12,6 @@ from models.date_time_utils import as_local_datetime
 from models.email_service import (
     EmailConfigurationError,
     format_email_reminder,
-    get_company_smtp_prefix,
     get_email_configuration,
     is_email_delivery_configured,
     is_email_delivery_enabled,
@@ -46,7 +45,7 @@ SLACK_PENDING_OUTCOME_UNKNOWN = (
 EMAIL_MAX_ATTEMPTS = 4
 EMAIL_RETRY_DELAY = timedelta(minutes=5)
 EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE = (
-    "SMTP configuration is missing or invalid for this company."
+    "Brevo email configuration is missing or invalid for this company."
 )
 EMAIL_PENDING_STALE_AFTER = timedelta(minutes=2)
 EMAIL_DELIVERY_OUTCOME_UNAVAILABLE = (
@@ -393,15 +392,14 @@ def _email_ineligibility_reason(item, email_template, app_email_enabled):
     return None
 
 
-def _email_smtp_configuration_reason(item):
+def _email_configuration_reason(item):
     company_id = item.get("company_id")
     if not is_email_delivery_configured(company_id):
         return EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE
     try:
-        company_configuration = get_email_configuration(company_id)
+        get_email_configuration(company_id)
     except EmailConfigurationError:
         return EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE
-    item["email_smtp_prefix"] = company_configuration.smtp_prefix
     return None
 
 
@@ -3194,15 +3192,16 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
 def _email_error_details(error):
     code = str((error or {}).get("code") or "email_delivery_failed")
     details = {
-        "network_error": "Unable to reach the SMTP server.",
-        "timeout": "The SMTP server connection timed out.",
-        "rate_limited": "The SMTP server is temporarily rate limited.",
-        "provider_unavailable": "The SMTP server is temporarily unavailable.",
-        "provider_bad_request": "The SMTP server rejected the email request.",
-        "provider_authentication_failed": "SMTP authentication failed.",
-        "provider_error": "The SMTP server rejected the email request.",
-        "recipient_rejected": "The SMTP server refused a recipient.",
-        "tls_error": "A secure connection to the SMTP server failed.",
+        "network_error": "Unable to reach the Brevo email API.",
+        "timeout": "The Brevo email API request timed out.",
+        "rate_limited": "The Brevo rate limit was exceeded.",
+        "provider_unavailable": "Brevo is temporarily unavailable.",
+        "provider_bad_request": "Brevo rejected the email request.",
+        "provider_authentication_failed": "Brevo API authentication failed.",
+        "provider_error": "Brevo rejected the email request.",
+        "delivery_outcome_unavailable": (
+            "Brevo acceptance could not be confirmed; manual review is required."
+        ),
         "configuration_error": "Email delivery configuration is invalid.",
         "recipient_email_missing": "A selected recipient email address is missing.",
         "recipient_email_invalid": "A selected recipient email address is invalid.",
@@ -3224,7 +3223,12 @@ def _is_retryable_email_error(error):
     }
 
 
-def _email_retry_pending_addresses(email_addresses, delivery):
+def _email_retry_pending_addresses(
+    email_addresses,
+    delivery,
+    *,
+    retryable_only=False,
+):
     if not isinstance(email_addresses, list) or not email_addresses:
         return None
     if not isinstance(delivery, dict):
@@ -3280,20 +3284,40 @@ def _email_retry_pending_addresses(email_addresses, delivery):
         return None
 
     if delivered is not None:
-        return [
+        pending_addresses = [
             address
             for normalized, address in reserved_by_address.items()
             if normalized not in delivered
         ]
+    else:
+        logger.warning(
+            "Email API response omitted delivered-address outcomes; "
+            "retrying only explicitly failed recipients."
+        )
+        pending_addresses = [
+            address
+            for normalized, address in reserved_by_address.items()
+            if normalized in failed
+        ]
 
-    logger.warning(
-        "SMTP response omitted delivered-address outcomes; "
-        "retrying only explicitly failed recipients."
-    )
+    if "retryable_failed_addresses" not in delivery:
+        return pending_addresses
+    retryable = normalized_outcomes("retryable_failed_addresses", True)
+    if (
+        retryable is None
+        or failed is None
+        or not retryable.issubset(failed)
+        or not retryable.issubset({
+            address.casefold() for address in pending_addresses
+        })
+    ):
+        return None
+    if not retryable_only:
+        return pending_addresses
     return [
         address
-        for normalized, address in reserved_by_address.items()
-        if normalized in failed
+        for address in pending_addresses
+        if address.casefold() in retryable
     ]
 
 
@@ -3327,6 +3351,7 @@ def _record_email_attempt(
         else _email_error_details(delivery_error)
     )
     email_addresses = reservation.get("email_addresses", [])
+    retryable_email_addresses = []
     if success:
         pending_email_addresses = _email_retry_pending_addresses(
             email_addresses,
@@ -3348,13 +3373,20 @@ def _record_email_attempt(
             email_addresses,
             delivery,
         )
+        retryable_email_addresses = _email_retry_pending_addresses(
+            email_addresses,
+            delivery,
+            retryable_only=True,
+        )
         outcome_error = (
             malformed_result
             or pending_email_addresses is None
+            or retryable_email_addresses is None
             or not pending_email_addresses
         )
         if outcome_error:
             pending_email_addresses = []
+            retryable_email_addresses = []
             error_message = EMAIL_DELIVERY_OUTCOME_UNAVAILABLE
             error_code = "delivery_outcome_unavailable"
 
@@ -3362,6 +3394,7 @@ def _record_email_attempt(
         not success
         and not outcome_error
         and attempt_number < EMAIL_MAX_ATTEMPTS
+        and bool(retryable_email_addresses)
         and _is_retryable_email_error(delivery_error)
     )
     status = "sent" if success else "retrying" if retryable else "failed"
@@ -3369,9 +3402,10 @@ def _record_email_attempt(
         reservation["message"]["subject"],
         reservation["message"]["text_body"],
         reservation["message"].get("html_body"),
-        pending_email_addresses=pending_email_addresses,
+        pending_email_addresses=(
+            retryable_email_addresses if retryable else []
+        ),
         company_id=item.get("company_id"),
-        smtp_config_prefix=item.get("email_smtp_prefix"),
     )
 
     cursor.execute(
@@ -3475,7 +3509,6 @@ def _email_message_snapshot(
     *,
     pending_email_addresses=None,
     company_id=None,
-    smtp_config_prefix=None,
 ):
     snapshot = {
         "subject": subject,
@@ -3486,8 +3519,6 @@ def _email_message_snapshot(
         snapshot["pending_email_addresses"] = list(pending_email_addresses)
     if company_id is not None:
         snapshot["company_id"] = company_id
-    if smtp_config_prefix is not None:
-        snapshot["smtp_config_prefix"] = smtp_config_prefix
     return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -3512,13 +3543,6 @@ def _decode_email_message_snapshot(value):
         or snapshot["company_id"] < 1
     ):
         return None
-    if "smtp_config_prefix" in snapshot:
-        smtp_config_prefix = snapshot["smtp_config_prefix"]
-        if (
-            not isinstance(smtp_config_prefix, str)
-            or smtp_config_prefix not in {"COMPANY_1", "COMPANY_2"}
-        ):
-            return None
     if "pending_email_addresses" in snapshot:
         pending = snapshot["pending_email_addresses"]
         if not isinstance(pending, list) or any(
@@ -3666,7 +3690,7 @@ def run_email_scheduler(
                         email_template,
                         application_email_enabled,
                     )
-                    or _email_smtp_configuration_reason(item)
+                    or _email_configuration_reason(item)
                 )
             )
         ]
@@ -3765,7 +3789,7 @@ def run_email_scheduler(
                 application_email_enabled,
             )
             if reason is None:
-                reason = _email_smtp_configuration_reason(item)
+                reason = _email_configuration_reason(item)
             if reason:
                 continue
 
@@ -3798,7 +3822,6 @@ def run_email_scheduler(
                 html_body,
                 pending_email_addresses=email_addresses,
                 company_id=item["company_id"],
-                smtp_config_prefix=item["email_smtp_prefix"],
             )
             scheduled_at = _scheduled_datetime(
                 item["expiry_date"],
@@ -3860,11 +3883,10 @@ def run_email_scheduler(
             if message is not None and not {
                 "pending_email_addresses",
                 "company_id",
-                "smtp_config_prefix",
             }.issubset(message):
                 retry_review_reason = (
                     "Retry paused because this legacy message snapshot lacks "
-                    "company SMTP or per-address delivery data; manual review "
+                    "company or per-address delivery data; manual review "
                     "is required."
                 )
             elif (
@@ -3875,18 +3897,6 @@ def run_email_scheduler(
                     "Retry paused because the reminder company changed; "
                     "manual review is required."
                 )
-            elif message is not None:
-                try:
-                    current_smtp_prefix = get_company_smtp_prefix(
-                        candidate["company_id"]
-                    )
-                except EmailConfigurationError:
-                    current_smtp_prefix = None
-                if current_smtp_prefix != message["smtp_config_prefix"]:
-                    retry_review_reason = (
-                        "Retry paused because the company SMTP mapping changed; "
-                        "manual review is required."
-                    )
             if retry_review_reason:
                 logger.warning(
                     "Skipping email retry requiring manual review "
@@ -3958,7 +3968,7 @@ def run_email_scheduler(
                     application_email_enabled,
                 )
                 if reason is None:
-                    reason = _email_smtp_configuration_reason(item)
+                    reason = _email_configuration_reason(item)
             if reason is None and message is None:
                 reason = "Retry cancelled because the message snapshot is invalid."
             if reason:
@@ -4028,9 +4038,6 @@ def run_email_scheduler(
                     "status": "active",
                     "email_enabled": True,
                     "company_id": reservation["item"]["company_id"],
-                    "smtp_config_prefix": reservation["item"][
-                        "email_smtp_prefix"
-                    ],
                 },
                 reservation["message"]["subject"],
                 reservation["message"]["text_body"],
