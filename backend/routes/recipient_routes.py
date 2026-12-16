@@ -7,6 +7,8 @@ from models.recipient_model import (
     CompanyNotFoundError,
     DatabaseUnavailableError,
     DuplicateRecipientError,
+    InactiveCompanyError,
+    InvalidCompanyEmailSelectionError,
     EmployeeNotFoundError,
     ItemCompanyMismatchError,
     ItemNotFoundError,
@@ -30,8 +32,10 @@ TEXT_FIELDS = {
 }
 UPDATE_FIELDS = set(BOOLEAN_FIELDS) | set(TEXT_FIELDS) | {"status"}
 ASSOCIATION_FIELDS = {"company_id", "item_record_id"}
-UPDATE_FIELDS |= ASSOCIATION_FIELDS | {"employee_id"}
+COMPANY_EMAIL_IDS_FIELD = "company_email_ids"
+UPDATE_FIELDS |= ASSOCIATION_FIELDS | {"employee_id", COMPANY_EMAIL_IDS_FIELD}
 CREATE_FIELDS = UPDATE_FIELDS
+COMPANY_EMAIL_ID_MAX = 18446744073709551615
 CHANNELS = {
     "email": "Email",
     "sms": "SMS",
@@ -62,6 +66,38 @@ def _parse_id(value, field_name, *, optional=False):
     if not 1 <= parsed_id <= 2147483647:
         raise ValueError(f"{field_name} must be a positive integer.")
     return parsed_id
+
+
+def _parse_company_email_ids(value):
+    if not isinstance(value, list):
+        raise ValueError("company_email_ids must be a list.")
+
+    parsed_ids = []
+    seen_ids = set()
+    for value_id in value:
+        if isinstance(value_id, bool):
+            raise ValueError("company_email_ids must contain positive integer IDs.")
+        if isinstance(value_id, int):
+            normalized_id = str(value_id)
+        elif (
+            isinstance(value_id, str)
+            and value_id
+            and value_id.isascii()
+            and value_id.isdecimal()
+        ):
+            normalized_id = value_id
+        else:
+            raise ValueError("company_email_ids must contain positive integer IDs.")
+
+        parsed_id = int(normalized_id)
+        if not 1 <= parsed_id <= COMPANY_EMAIL_ID_MAX:
+            raise ValueError("company_email_ids must contain positive integer IDs.")
+        normalized_id = str(parsed_id)
+        if normalized_id in seen_ids:
+            raise ValueError("company_email_ids must not contain duplicates.")
+        seen_ids.add(normalized_id)
+        parsed_ids.append(normalized_id)
+    return parsed_ids
 
 
 def _parse_boolean_fields(payload, fields):
@@ -141,6 +177,10 @@ def _validate_create_payload(payload):
         payload["item_record_id"],
         "item_record_id",
     )
+    if COMPANY_EMAIL_IDS_FIELD in fields:
+        values[COMPANY_EMAIL_IDS_FIELD] = _parse_company_email_ids(
+            payload[COMPANY_EMAIL_IDS_FIELD]
+        )
     employee_id = _parse_id(
         payload.get("employee_id"),
         "employee_id",
@@ -177,6 +217,10 @@ def _validate_update_payload(payload):
             payload["employee_id"],
             "employee_id",
             optional=True,
+        )
+    if COMPANY_EMAIL_IDS_FIELD in fields:
+        values[COMPANY_EMAIL_IDS_FIELD] = _parse_company_email_ids(
+            payload[COMPANY_EMAIL_IDS_FIELD]
         )
     return values
 
@@ -272,6 +316,8 @@ def create_recipient_route():
         return jsonify({"success": False, "message": str(error)}), 400
     except (
         CompanyNotFoundError,
+        InactiveCompanyError,
+        InvalidCompanyEmailSelectionError,
         ItemCompanyMismatchError,
         ItemNotFoundError,
     ) as error:
@@ -344,6 +390,8 @@ def edit_recipient(recipient_id):
         return jsonify({"success": False, "message": str(error)}), 400
     except (
         CompanyNotFoundError,
+        InactiveCompanyError,
+        InvalidCompanyEmailSelectionError,
         ItemCompanyMismatchError,
         ItemNotFoundError,
     ) as error:

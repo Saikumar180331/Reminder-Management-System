@@ -3,6 +3,7 @@ import { apiFetch } from "./apiClient";
 const RECIPIENTS_URL = "/api/recipients";
 const COMPANIES_URL = "/api/companies";
 const ITEMS_URL = "/api/items";
+const COMPANY_EMAILS_URL = "/api/company-emails";
 
 async function request(path, options = {}) {
   const response = await apiFetch(path, {
@@ -21,6 +22,17 @@ async function request(path, options = {}) {
 }
 
 function mapRecipient(recipient) {
+  const companyEmailAddresses = Array.isArray(recipient.company_email_addresses)
+    ? recipient.company_email_addresses.map(address => ({
+      id: String(address.id),
+      emailAddress: address.email_address,
+      isActive: Boolean(address.is_active)
+    }))
+    : [];
+  const companyEmailIds = Array.isArray(recipient.company_email_ids)
+    ? recipient.company_email_ids.map(String)
+    : companyEmailAddresses.map(address => address.id);
+
   return {
     id: recipient.id,
     recipientId: `RCP-${recipient.id}`,
@@ -36,6 +48,8 @@ function mapRecipient(recipient) {
     itemName: recipient.item_name || "",
     email: recipient.email || "",
     employeeEmail: recipient.employee_email || "",
+    companyEmailIds,
+    companyEmailAddresses,
     mobileNumber: recipient.employee_phone || "",
     channels: {
       email: Boolean(recipient.email_enabled),
@@ -68,7 +82,30 @@ function toRecipientPayload(values) {
       : null;
   }
 
+  if (Object.prototype.hasOwnProperty.call(values, "companyEmailIds")) {
+    payload.company_email_ids = Array.isArray(values.companyEmailIds)
+      ? [...new Set(values.companyEmailIds.map(String))]
+      : [];
+  }
+
   return payload;
+}
+
+function mapCompanyEmailAddress(address) {
+  if (
+    !address ||
+    address.id == null ||
+    typeof address.email_address !== "string"
+  ) {
+    throw new Error("The company email server returned an invalid address.");
+  }
+
+  return {
+    id: String(address.id),
+    companyId: String(address.company_id),
+    emailAddress: address.email_address,
+    isActive: Boolean(address.is_active)
+  };
 }
 
 export async function getRecipients(filters = {}) {
@@ -116,6 +153,62 @@ export async function getItemsForCompany(companyId) {
     throw new Error("The item server returned an invalid list.");
   }
   return items;
+}
+
+export async function getCompanyEmailAddresses(
+  companyId,
+  { includeInactive = false } = {}
+) {
+  if (!companyId) {
+    return [];
+  }
+
+  const query = new URLSearchParams({ company_id: String(companyId) });
+  if (includeInactive) {
+    query.set("include_inactive", "true");
+  }
+  const result = await request(`${COMPANY_EMAILS_URL}?${query.toString()}`);
+  if (!Array.isArray(result?.email_addresses)) {
+    throw new Error("The company email server returned an invalid list.");
+  }
+  return result.email_addresses.map(mapCompanyEmailAddress);
+}
+
+export async function addCompanyEmailAddress(companyId, emailAddress) {
+  const result = await request(COMPANY_EMAILS_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      company_id: Number(companyId),
+      email_address: emailAddress
+    })
+  });
+  return mapCompanyEmailAddress(result?.email_address);
+}
+
+export async function updateCompanyEmailAddress(emailId, emailAddress) {
+  const result = await request(
+    `${COMPANY_EMAILS_URL}/${encodeURIComponent(emailId)}`,
+    {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ email_address: emailAddress })
+    }
+  );
+  return mapCompanyEmailAddress(result?.email_address);
+}
+
+export async function setCompanyEmailAddressActive(emailId, active) {
+  const action = active ? "activate" : "deactivate";
+  const result = await request(
+    `${COMPANY_EMAILS_URL}/${encodeURIComponent(emailId)}/${action}`,
+    { method: "PATCH" }
+  );
+  return mapCompanyEmailAddress(result?.email_address);
 }
 
 export async function getRecipientById(id) {

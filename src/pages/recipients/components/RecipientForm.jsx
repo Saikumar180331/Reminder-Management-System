@@ -2,15 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Plus, Save, X } from "lucide-react";
 import ChannelPreferences from "./ChannelPreferences";
 import {
+  getCompanyEmailAddresses,
   getCompanies,
   getItemsForCompany
 } from "../../../services/recipientApiService";
 import {
-  getReceivingEmailSelections,
-  getCompanyEmailAddresses,
-  isValidEmailAddress,
-  saveReceivingEmailSelections
+  isValidEmailAddress
 } from "../../../services/companyEmailDraftService";
+import {
+  getActiveCompanyEmailSelection,
+  getAvailableOrSavedCompanyEmailSelection,
+  resetCompanyEmailSelection,
+  updateCompanyEmailSelection
+} from "../../../services/recipientEmailSelection";
 import { isEmployeeInactive } from "../../../services/recipientService";
 import EmailConfigurationModal from "./EmailConfigurationModal";
 
@@ -59,42 +63,12 @@ function createInitialForm(recipient, employees) {
 }
 
 function getInitialEmailSelection(recipient) {
-  const companyId = String(recipient?.companyId || "");
-  const formKey = String(recipient?.id || "new-recipient");
-
-  try {
-    return {
-      companyId,
-      addresses: getReceivingEmailSelections(formKey, companyId),
-      error: ""
-    };
-  } catch (error) {
-    return {
-      companyId,
-      addresses: [],
-      error: error instanceof Error
-        ? error.message
-        : "Unable to restore the saved email selection."
-    };
-  }
-}
-
-function getCompanyEmailState(companyId) {
-  try {
-    return {
-      companyId: String(companyId || ""),
-      addresses: getCompanyEmailAddresses(companyId),
-      error: ""
-    };
-  } catch (error) {
-    return {
-      companyId: String(companyId || ""),
-      addresses: [],
-      error: error instanceof Error
-        ? error.message
-        : "Unable to load company email addresses."
-    };
-  }
+  return {
+    companyId: String(recipient?.companyId || ""),
+    ids: Array.isArray(recipient?.companyEmailIds)
+      ? recipient.companyEmailIds.map(String)
+      : []
+  };
 }
 
 function RecipientForm({
@@ -112,35 +86,90 @@ function RecipientForm({
   const [companiesLoading, setCompaniesLoading] = useState(true);
   const [companiesError, setCompaniesError] = useState("");
   const [companyReloadKey, setCompanyReloadKey] = useState(0);
+  const [companyEmailReloadKey, setCompanyEmailReloadKey] = useState(0);
   const [items, setItems] = useState([]);
   const [itemsLoading, setItemsLoading] = useState(
     Boolean(initialRecipient?.companyId)
   );
   const [itemsError, setItemsError] = useState("");
   const [itemReloadKey, setItemReloadKey] = useState(0);
-  const emailFormKey = String(initialRecipient?.id || "new-recipient");
   const [emailSelection, setEmailSelection] = useState(
     () => getInitialEmailSelection(initialRecipient)
   );
-  const [emailSelectionError, setEmailSelectionError] = useState(
-    emailSelection.error
-  );
+  const [emailSelectionError, setEmailSelectionError] = useState("");
   const [emailDropdownOpen, setEmailDropdownOpen] = useState(false);
   const [emailConfigurationOpen, setEmailConfigurationOpen] = useState(false);
-  const [companyEmailState, setCompanyEmailState] = useState(
-    () => getCompanyEmailState(form.companyId)
-  );
+  const [companyEmailState, setCompanyEmailState] = useState({
+    companyId: "",
+    addresses: [],
+    loading: false,
+    error: ""
+  });
   const emailDropdownRef = useRef(null);
-  const currentCompanyEmailState = companyEmailState.companyId === form.companyId
+  const companyEmailStateMatches =
+    companyEmailState.companyId === form.companyId &&
+    companyEmailState.reloadKey === companyEmailReloadKey;
+  const currentCompanyEmailState = companyEmailStateMatches
     ? companyEmailState
-    : getCompanyEmailState(form.companyId);
+    : { addresses: [], loading: Boolean(form.companyId), error: "" };
   const availableEmailAddresses = currentCompanyEmailState.addresses;
   const emailAddressError = currentCompanyEmailState.error;
-  const selectedEmailAddresses = emailSelection.companyId === form.companyId
-    ? emailSelection.addresses.filter(address =>
-      availableEmailAddresses.includes(address)
-    )
+  const emailAddressesLoading = currentCompanyEmailState.loading;
+  const selectedEmailIds = getActiveCompanyEmailSelection(
+    emailSelection,
+    form.companyId,
+    availableEmailAddresses
+  );
+  const isInitialRecipientCompany =
+    String(initialRecipient?.companyId || "") === String(form.companyId || "");
+  const savedCompanyEmailAddresses =
+    isInitialRecipientCompany &&
+    Array.isArray(initialRecipient?.companyEmailAddresses)
+      ? initialRecipient.companyEmailAddresses
+      : [];
+  const savedCompanyEmailIds = isInitialRecipientCompany
+    ? [
+      ...(Array.isArray(initialRecipient?.companyEmailIds)
+        ? initialRecipient.companyEmailIds.map(String)
+        : []),
+      ...savedCompanyEmailAddresses.map(address => String(address.id))
+    ]
     : [];
+  const selectedIds = new Set(
+    emailSelection.companyId === form.companyId
+      ? emailSelection.ids.map(String)
+      : []
+  );
+  const availableEmailIds = new Set(
+    availableEmailAddresses.map(address => String(address.id))
+  );
+  const unavailableSavedEmailAddresses = savedCompanyEmailAddresses
+    .filter(address => {
+      const id = String(address.id);
+      return (
+        savedCompanyEmailIds.includes(id) &&
+        selectedIds.has(id) &&
+        !availableEmailIds.has(id)
+      );
+    })
+    .map(address => ({
+      ...address,
+      id: String(address.id),
+      isActive: emailAddressesLoading || emailAddressError
+        ? Boolean(address.isActive)
+        : false
+    }));
+  const selectedEmailAddresses = emailSelection.companyId === form.companyId
+    ? [
+      ...availableEmailAddresses.filter(address =>
+        selectedEmailIds.includes(address.id)
+      ),
+      ...unavailableSavedEmailAddresses
+    ]
+    : [];
+  const selectedCompanyEmailIds = selectedEmailAddresses.map(
+    address => address.id
+  );
   const selectedEmployee = employees.find(
     employee => String(employee.id) === form.employeeId
   );
@@ -211,6 +240,74 @@ function RecipientForm({
   }, [form.companyId, itemReloadKey]);
 
   useEffect(() => {
+    let active = true;
+    const companyId = String(form.companyId || "");
+
+    if (!companyId) {
+      return () => {
+        active = false;
+      };
+    }
+
+    getCompanyEmailAddresses(companyId)
+      .then(addresses => {
+        if (active) {
+          const activeAddresses = addresses.filter(address => address.isActive);
+          setCompanyEmailState({
+            companyId,
+            reloadKey: companyEmailReloadKey,
+            addresses: activeAddresses,
+            loading: false,
+            error: ""
+          });
+          setEmailSelection(previous => {
+            if (previous.companyId !== companyId) {
+              return previous;
+            }
+
+            return {
+              ...previous,
+              ids: getAvailableOrSavedCompanyEmailSelection(
+                previous,
+                companyId,
+                activeAddresses,
+                String(initialRecipient?.companyId || "") === companyId
+                  ? [
+                    ...(Array.isArray(initialRecipient?.companyEmailIds)
+                      ? initialRecipient.companyEmailIds
+                      : []),
+                    ...(Array.isArray(initialRecipient?.companyEmailAddresses)
+                      ? initialRecipient.companyEmailAddresses.map(
+                        address => address.id
+                      )
+                      : [])
+                  ]
+                  : []
+              )
+            };
+          });
+        }
+      })
+      .catch(error => {
+        if (active) {
+          setCompanyEmailState({
+            companyId,
+            reloadKey: companyEmailReloadKey,
+            addresses: [],
+            loading: false,
+            error: error instanceof Error
+              ? error.message
+              : "Unable to load company email addresses."
+          });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [form.companyId, companyEmailReloadKey, initialRecipient]);
+
+  useEffect(() => {
     if (!emailDropdownOpen) {
       return undefined;
     }
@@ -264,42 +361,21 @@ function RecipientForm({
 
   const handleCompanyChange = event => {
     const companyId = event.target.value;
-    let selectedAddresses = [];
-    let selectionError = "";
-    if (!form.companyId && companyId) {
-      try {
-        const availableAddresses = getCompanyEmailAddresses(companyId);
-        selectedAddresses = getReceivingEmailSelections(
-          emailFormKey,
-          companyId
-        ).filter(address => availableAddresses.includes(address));
-      } catch (error) {
-        selectionError = error instanceof Error
-          ? error.message
-          : "Unable to restore the saved email selection.";
-      }
-    }
-
     setForm(previous => ({
       ...previous,
       companyId,
       itemRecordId: ""
     }));
-    setCompanyEmailState(getCompanyEmailState(companyId));
+    setCompanyEmailState({
+      companyId,
+      reloadKey: companyEmailReloadKey,
+      addresses: [],
+      loading: Boolean(companyId),
+      error: ""
+    });
     setEmailDropdownOpen(false);
-    setEmailSelection({ companyId, addresses: selectedAddresses });
-    setEmailSelectionError(selectionError);
-    if (companyId) {
-      try {
-        saveReceivingEmailSelections(emailFormKey, companyId, selectedAddresses);
-      } catch (error) {
-        setEmailSelectionError(
-          error instanceof Error
-            ? error.message
-            : "Unable to save the temporary email selection."
-        );
-      }
-    }
+    setEmailSelection(resetCompanyEmailSelection(companyId));
+    setEmailSelectionError("");
     setItems([]);
     setItemsError("");
     setItemsLoading(Boolean(companyId));
@@ -331,60 +407,26 @@ function RecipientForm({
     setErrors(previous => ({ ...previous, channels: "" }));
   };
 
-  const updateEmailSelection = (address, selected) => {
-    const nextAddresses = selected
-      ? [...selectedEmailAddresses, address]
-      : selectedEmailAddresses.filter(value => value !== address);
-    const nextSelection = {
-      companyId: form.companyId,
-      addresses: nextAddresses
-    };
-
-    setEmailSelection(nextSelection);
+  const updateEmailSelection = (addressId, selected) => {
+    setEmailSelection(previous =>
+      updateCompanyEmailSelection(previous, form.companyId, addressId, selected)
+    );
     setEmailSelectionError("");
-    try {
-      saveReceivingEmailSelections(emailFormKey, form.companyId, nextAddresses);
-    } catch (error) {
-      setEmailSelectionError(
-        error instanceof Error
-          ? error.message
-          : "Unable to save the temporary email selection."
-      );
-    }
   };
 
-  const handleConfiguredEmailsChanged = (companyId, addresses) => {
-    if (String(companyId) === String(form.companyId)) {
-      setCompanyEmailState({
-        companyId: String(companyId),
-        addresses,
-        error: ""
-      });
-    }
+  const handleConfiguredEmailsChanged = companyId => {
     if (String(companyId) !== String(form.companyId)) {
       return;
     }
 
-    const filteredAddresses = selectedEmailAddresses.filter(address =>
-      addresses.includes(address)
-    );
-    if (filteredAddresses.length !== selectedEmailAddresses.length) {
-      const nextSelection = {
-        companyId: form.companyId,
-        addresses: filteredAddresses
-      };
-      setEmailSelection(nextSelection);
-      try {
-        saveReceivingEmailSelections(emailFormKey, form.companyId, filteredAddresses);
-        setEmailSelectionError("");
-      } catch (error) {
-        setEmailSelectionError(
-          error instanceof Error
-            ? error.message
-            : "Unable to update the temporary email selection."
-        );
-      }
-    }
+    setCompanyEmailState(previous => ({
+      companyId: String(companyId),
+      reloadKey: companyEmailReloadKey + 1,
+      addresses: previous.addresses,
+      loading: true,
+      error: ""
+    }));
+    setCompanyEmailReloadKey(value => value + 1);
   };
 
   const validate = () => {
@@ -395,6 +437,19 @@ function RecipientForm({
     }
     if (!form.itemRecordId) {
       nextErrors.itemRecordId = "Select an item.";
+    }
+    if (form.companyId && emailAddressesLoading) {
+      nextErrors.companyEmailIds = "Wait for company email addresses to load.";
+    } else if (form.companyId && emailAddressError) {
+      nextErrors.companyEmailIds =
+        "Company email addresses could not be verified. Retry before saving.";
+    } else if (
+      selectedEmailIds.some(id =>
+        !availableEmailAddresses.some(address => address.id === id)
+      )
+    ) {
+      nextErrors.companyEmailIds =
+        "Refresh company email addresses before saving this selection.";
     }
     if (form.email.trim() && !isValidEmailAddress(form.email)) {
       nextErrors.email = "Enter a valid email address.";
@@ -423,6 +478,7 @@ function RecipientForm({
       slackUserId: form.slackUserId.trim(),
       slackChannel: form.slackChannel.trim(),
       employeeName: employee?.name || form.employeeName,
+      companyEmailIds: selectedCompanyEmailIds,
       employee
     });
   };
@@ -654,12 +710,17 @@ function RecipientForm({
               {selectedEmailAddresses.length > 0 && (
                 <ul className="recipient-selected-email-list" aria-label="Selected receiving email addresses">
                   {selectedEmailAddresses.map(address => (
-                    <li key={address}>
-                      <span>{address}</span>
+                    <li key={address.id}>
+                      <span>{address.emailAddress}</span>
+                      {!address.isActive && (
+                        <span className="recipient-selected-email-status">
+                          Inactive
+                        </span>
+                      )}
                       <button
-                        aria-label={`Remove ${address}`}
+                        aria-label={`Remove ${address.emailAddress}`}
                         type="button"
-                        onClick={() => updateEmailSelection(address, false)}
+                        onClick={() => updateEmailSelection(address.id, false)}
                       >
                         <X size={14} />
                       </button>
@@ -700,28 +761,38 @@ function RecipientForm({
                 role="group"
               >
                 {emailAddressError ? (
-                  <p className="recipient-field-error" role="alert">
-                    {emailAddressError}
+                <p className="recipient-field-error" role="alert">
+                  {emailAddressError}{" "}
+                  <button
+                    type="button"
+                    onClick={() => setCompanyEmailReloadKey(value => value + 1)}
+                  >
+                    Retry
+                  </button>
                   </p>
                 ) : !form.companyId ? (
                   <p className="recipient-email-dropdown-empty">
                     Select a company to view its configured addresses.
                   </p>
+              ) : emailAddressesLoading ? (
+                <p className="recipient-email-dropdown-empty" role="status">
+                  Loading company email addresses...
+                </p>
                 ) : availableEmailAddresses.length === 0 ? (
                   <p className="recipient-email-dropdown-empty">
                     No addresses configured for this company. Use Add Email to add addresses.
                   </p>
                 ) : (
                   availableEmailAddresses.map(address => (
-                    <label className="recipient-email-option" key={address}>
+                  <label className="recipient-email-option" key={address.id}>
                       <input
-                        checked={selectedEmailAddresses.includes(address)}
+                      checked={selectedEmailIds.includes(address.id)}
                         onChange={event =>
-                          updateEmailSelection(address, event.target.checked)
+                        updateEmailSelection(address.id, event.target.checked)
                         }
                         type="checkbox"
                       />
-                      <span>{address}</span>
+                    <span>{address.emailAddress}</span>
                     </label>
                   ))
                 )}
@@ -735,9 +806,14 @@ function RecipientForm({
         {emailSelectionError && (
           <p className="recipient-field-error" role="alert">{emailSelectionError}</p>
         )}
+        {errors.companyEmailIds && (
+          <p className="recipient-field-error" role="alert">
+            {errors.companyEmailIds}
+          </p>
+        )}
         <small className="recipient-email-draft-hint">
-          Receiving address selections are stored locally for this form only. They are
-          not included in the backend recipient save and do not send email.
+          Selected addresses are saved with this recipient for future email integration.
+          They do not trigger email delivery.
         </small>
       </section>
 

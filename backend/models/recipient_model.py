@@ -18,11 +18,19 @@ class CompanyNotFoundError(Exception):
     pass
 
 
+class InactiveCompanyError(Exception):
+    pass
+
+
 class ItemNotFoundError(Exception):
     pass
 
 
 class ItemCompanyMismatchError(Exception):
+    pass
+
+
+class InvalidCompanyEmailSelectionError(Exception):
     pass
 
 
@@ -53,6 +61,45 @@ def _serialize_recipient(row):
     for field in ("email_enabled", "sms_enabled", "slack_enabled"):
         recipient[field] = bool(recipient[field])
     return recipient
+
+
+def _attach_company_email_addresses(cursor, recipients):
+    if not recipients:
+        return recipients
+
+    recipient_ids = [recipient["id"] for recipient in recipients]
+    placeholders = ", ".join(["%s"] * len(recipient_ids))
+    cursor.execute(
+        f"""
+        SELECT
+            rea.recipient_id,
+            cea.id,
+            cea.email_address,
+            cea.is_active
+        FROM recipient_email_addresses AS rea
+        JOIN company_email_addresses AS cea
+            ON cea.id = rea.company_email_id
+        WHERE rea.recipient_id IN ({placeholders})
+        ORDER BY rea.recipient_id, cea.email_address, cea.id
+        """,
+        tuple(recipient_ids),
+    )
+
+    addresses_by_recipient = {recipient_id: [] for recipient_id in recipient_ids}
+    for row in cursor.fetchall():
+        addresses_by_recipient[str(row["recipient_id"])].append({
+            "id": str(row["id"]),
+            "email_address": row["email_address"],
+            "is_active": bool(row["is_active"]),
+        })
+
+    for recipient in recipients:
+        addresses = addresses_by_recipient[recipient["id"]]
+        recipient["company_email_addresses"] = addresses
+        recipient["company_email_ids"] = [
+            address["id"] for address in addresses
+        ]
+    return recipients
 
 
 def _fetch_recipient(cursor, recipient_id):
@@ -88,7 +135,10 @@ def _fetch_recipient(cursor, recipient_id):
         """,
         (recipient_id,),
     )
-    return _serialize_recipient(cursor.fetchone())
+    recipient = _serialize_recipient(cursor.fetchone())
+    if recipient is None:
+        return None
+    return _attach_company_email_addresses(cursor, [recipient])[0]
 
 
 def get_all_recipients(filters=None):
@@ -171,7 +221,8 @@ def get_all_recipients(filters=None):
     cursor = connection.cursor(dictionary=True)
     try:
         cursor.execute(query, tuple(values))
-        return [_serialize_recipient(row) for row in cursor.fetchall()]
+        recipients = [_serialize_recipient(row) for row in cursor.fetchall()]
+        return _attach_company_email_addresses(cursor, recipients)
     finally:
         cursor.close()
         connection.close()
@@ -244,6 +295,118 @@ def _validate_company_item(cursor, company_id, item_record_id):
         )
 
 
+def _validate_active_company(cursor, company_id):
+    cursor.execute(
+        "SELECT is_active FROM companies WHERE id = %s FOR UPDATE",
+        (company_id,),
+    )
+    company = cursor.fetchone()
+    if company is None:
+        raise CompanyNotFoundError("Selected company does not exist.")
+    if not bool(company["is_active"]):
+        raise InactiveCompanyError("Selected company is inactive.")
+
+
+def _validate_company_email_ids(
+    cursor,
+    company_id,
+    company_email_ids,
+    *,
+    existing_ids=(),
+):
+    if not isinstance(company_email_ids, (list, tuple)):
+        raise InvalidCompanyEmailSelectionError(
+            "company_email_ids must be a list of email address IDs."
+        )
+
+    normalized_ids = [str(email_id) for email_id in company_email_ids]
+    existing_ids = {str(email_id) for email_id in existing_ids}
+    if len(set(normalized_ids)) != len(normalized_ids):
+        raise InvalidCompanyEmailSelectionError(
+            "Duplicate company email address IDs are not allowed."
+        )
+    if not normalized_ids:
+        return []
+
+    placeholders = ", ".join(["%s"] * len(normalized_ids))
+    cursor.execute(
+        f"""
+        SELECT id, company_id, is_active
+        FROM company_email_addresses
+        WHERE id IN ({placeholders})
+        FOR UPDATE
+        """,
+        tuple(normalized_ids),
+    )
+    records = {
+        str(row["id"]): row
+        for row in cursor.fetchall()
+    }
+
+    for email_id in normalized_ids:
+        record = records.get(email_id)
+        if record is None:
+            raise InvalidCompanyEmailSelectionError(
+                "One or more selected company email addresses no longer exist."
+            )
+        if int(record["company_id"]) != company_id:
+            raise InvalidCompanyEmailSelectionError(
+                "Every selected email address must belong to the recipient's company."
+            )
+        if not bool(record["is_active"]) and email_id not in existing_ids:
+            raise InvalidCompanyEmailSelectionError(
+                "Inactive company email addresses cannot be selected."
+            )
+
+    return normalized_ids
+
+
+def _lock_recipient(cursor, recipient_id):
+    cursor.execute(
+        "SELECT id FROM recipients WHERE id = %s FOR UPDATE",
+        (recipient_id,),
+    )
+    return cursor.fetchone()
+
+
+def _get_recipient_company_email_ids(cursor, recipient_id):
+    cursor.execute(
+        """
+        SELECT company_email_id
+        FROM recipient_email_addresses
+        WHERE recipient_id = %s
+        FOR UPDATE
+        """,
+        (recipient_id,),
+    )
+    return [
+        str(row["company_email_id"])
+        for row in cursor.fetchall()
+    ]
+
+
+def _replace_recipient_company_emails(cursor, recipient_id, company_email_ids):
+    cursor.execute(
+        "DELETE FROM recipient_email_addresses WHERE recipient_id = %s",
+        (recipient_id,),
+    )
+    for email_id in company_email_ids:
+        try:
+            cursor.execute(
+                """
+                INSERT INTO recipient_email_addresses (
+                    recipient_id, company_email_id
+                )
+                VALUES (%s, %s)
+                """,
+                (recipient_id, email_id),
+            )
+        except mysql.connector.IntegrityError as error:
+            raise InvalidCompanyEmailSelectionError(
+                "A selected company email address is no longer available."
+            ) from error
+
+
 def _validate_employee(cursor, employee_id):
     if employee_id is None:
         return
@@ -276,18 +439,34 @@ def create_recipient(company_id, item_record_id, employee_id, fields, admin_id=N
     cursor = connection.cursor(dictionary=True)
     try:
         _validate_company_item(cursor, company_id, item_record_id)
+        _validate_active_company(cursor, company_id)
         _validate_employee(cursor, employee_id)
+        company_email_ids = _validate_company_email_ids(
+            cursor,
+            company_id,
+            fields.get("company_email_ids", []),
+        )
 
         placeholders = ", ".join(["%s"] * len(columns))
         column_list = ", ".join(columns)
-        cursor.execute(
-            f"""
-            INSERT INTO recipients ({column_list})
-            VALUES ({placeholders})
-            """,
-            tuple(values),
+        try:
+            cursor.execute(
+                f"""
+                INSERT INTO recipients ({column_list})
+                VALUES ({placeholders})
+                """,
+                tuple(values),
+            )
+        except mysql.connector.IntegrityError as error:
+            _raise_integrity_error(error)
+
+        recipient_id = cursor.lastrowid
+        _replace_recipient_company_emails(
+            cursor,
+            recipient_id,
+            company_email_ids,
         )
-        recipient = _fetch_recipient(cursor, cursor.lastrowid)
+        recipient = _fetch_recipient(cursor, recipient_id)
         record_activity(
             cursor,
             admin_id,
@@ -309,15 +488,13 @@ def create_recipient(company_id, item_record_id, employee_id, fields, admin_id=N
                         "sms_enabled",
                         "slack_enabled",
                         "status",
+                        "company_email_ids",
                     }
                 )
             },
         )
         connection.commit()
         return recipient
-    except mysql.connector.IntegrityError as error:
-        connection.rollback()
-        _raise_integrity_error(error)
     except Exception:
         connection.rollback()
         raise
@@ -330,31 +507,98 @@ def update_recipient(recipient_id, fields, admin_id=None):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     try:
+        if _lock_recipient(cursor, recipient_id) is None:
+            return None
+
         existing_recipient = _fetch_recipient(cursor, recipient_id)
         if existing_recipient is None:
             return None
 
+        company_changed = (
+            "company_id" in fields
+            and int(fields["company_id"]) != int(existing_recipient["company_id"])
+        )
         if "company_id" in fields:
             _validate_company_item(
                 cursor,
                 fields["company_id"],
                 fields["item_record_id"],
             )
+            if company_changed:
+                _validate_active_company(cursor, fields["company_id"])
         if "employee_id" in fields:
             _validate_employee(cursor, fields["employee_id"])
 
+        selected_email_ids = None
+        existing_email_ids = None
+        if "company_email_ids" in fields:
+            selected_email_ids = fields["company_email_ids"]
+            existing_email_ids = _get_recipient_company_email_ids(
+                cursor,
+                recipient_id,
+            )
+            if selected_email_ids:
+                target_company_id = fields.get(
+                    "company_id",
+                    existing_recipient["company_id"],
+                )
+                if not company_changed:
+                    _validate_active_company(cursor, target_company_id)
+                selected_email_ids = _validate_company_email_ids(
+                    cursor,
+                    target_company_id,
+                    selected_email_ids,
+                    existing_ids=existing_email_ids,
+                )
+        elif company_changed:
+            selected_email_ids = []
+
+        association_changed = False
+        if selected_email_ids is not None:
+            if existing_email_ids is None:
+                existing_email_ids = _get_recipient_company_email_ids(
+                    cursor,
+                    recipient_id,
+                )
+            association_changed = (
+                set(existing_email_ids) != set(selected_email_ids)
+            )
+
+        recipient_fields = {
+            field: value
+            for field, value in fields.items()
+            if field != "company_email_ids"
+        }
         changed_fields = [
             field
-            for field, value in fields.items()
+            for field, value in recipient_fields.items()
             if existing_recipient[field] != value
         ]
-        assignments = ", ".join(f"{field} = %s" for field in fields)
-        values = [fields[field] for field in fields]
-        values.append(recipient_id)
-        cursor.execute(
-            f"UPDATE recipients SET {assignments} WHERE id = %s",
-            tuple(values),
-        )
+        if recipient_fields:
+            assignments = ", ".join(
+                f"{field} = %s"
+                for field in recipient_fields
+            )
+            values = [recipient_fields[field] for field in recipient_fields]
+            values.append(recipient_id)
+            try:
+                cursor.execute(
+                    f"UPDATE recipients SET {assignments} WHERE id = %s",
+                    tuple(values),
+                )
+            except mysql.connector.IntegrityError as error:
+                _raise_integrity_error(error)
+
+        if association_changed:
+            _replace_recipient_company_emails(
+                cursor,
+                recipient_id,
+                selected_email_ids,
+            )
+
+        if association_changed:
+            changed_fields.append("company_email_ids")
+
         recipient = _fetch_recipient(cursor, recipient_id)
         if changed_fields:
             record_activity(
@@ -370,9 +614,6 @@ def update_recipient(recipient_id, fields, admin_id=None):
             )
         connection.commit()
         return recipient
-    except mysql.connector.IntegrityError as error:
-        connection.rollback()
-        _raise_integrity_error(error)
     except Exception:
         connection.rollback()
         raise

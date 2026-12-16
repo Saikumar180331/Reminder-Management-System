@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -9,8 +10,12 @@ from database import get_db_connection
 from models.activity_log_model import record_activity
 from models.date_time_utils import as_local_datetime
 from models.email_service import (
+    EmailConfigurationError,
     format_email_reminder,
+    get_company_smtp_prefix,
     get_email_configuration,
+    is_email_delivery_configured,
+    is_email_delivery_enabled,
     is_valid_email_address,
     render_email_template,
     send_email_message,
@@ -24,6 +29,7 @@ from models.slack_service import (
 
 
 SCHEDULER_POLL_INTERVAL_SECONDS = 30
+logger = logging.getLogger(__name__)
 AUTOMATIC_DUE_GRACE_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS + 5
 DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES = 24 * 60
 MISSED_AUTOMATIC_REMINDER_REASON = (
@@ -39,7 +45,13 @@ SLACK_PENDING_OUTCOME_UNKNOWN = (
 )
 EMAIL_MAX_ATTEMPTS = 4
 EMAIL_RETRY_DELAY = timedelta(minutes=5)
+EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE = (
+    "SMTP configuration is missing or invalid for this company."
+)
 EMAIL_PENDING_STALE_AFTER = timedelta(minutes=2)
+EMAIL_DELIVERY_OUTCOME_UNAVAILABLE = (
+    "Email delivery outcome could not be verified; automatic retry was not scheduled."
+)
 EMAIL_PENDING_OUTCOME_UNKNOWN = (
     "Delivery outcome is unknown because the scheduler stopped before recording "
     "the email provider response. The reminder was not retried to avoid a "
@@ -354,11 +366,20 @@ def _email_ineligibility_reason(item, email_template, app_email_enabled):
         "recipients.email_enabled",
     ):
         return "Email is disabled for the matched recipient."
-    address = item.get("email_recipient_email")
-    if not isinstance(address, str) or not address.strip():
-        return "The matched recipient has no email address."
-    if not is_valid_email_address(address.strip()):
-        return "The matched recipient email address is invalid."
+    addresses = item.get("email_recipient_addresses")
+    if not isinstance(addresses, list) or not addresses:
+        return (
+            "The matched recipient has no active associated company "
+            "email address."
+        )
+    if not any(
+        isinstance(address, str) and is_valid_email_address(address.strip())
+        for address in addresses
+    ):
+        return (
+            "The matched recipient has no valid associated company "
+            "email address."
+        )
     if not _database_boolean(
         app_email_enabled,
         "application_settings.email_enabled",
@@ -370,6 +391,63 @@ def _email_ineligibility_reason(item, email_template, app_email_enabled):
     ):
         return "The email notification template is disabled."
     return None
+
+
+def _email_smtp_configuration_reason(item):
+    company_id = item.get("company_id")
+    if not is_email_delivery_configured(company_id):
+        return EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE
+    try:
+        company_configuration = get_email_configuration(company_id)
+    except EmailConfigurationError:
+        return EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE
+    item["email_smtp_prefix"] = company_configuration.smtp_prefix
+    return None
+
+
+def _load_active_company_email_addresses(cursor, recipient_ids):
+    unique_ids = sorted({
+        recipient_id
+        for recipient_id in recipient_ids
+        if recipient_id is not None
+    })
+    addresses_by_recipient = {recipient_id: [] for recipient_id in unique_ids}
+    batch_size = 250
+    for offset in range(0, len(unique_ids), batch_size):
+        batch = unique_ids[offset:offset + batch_size]
+        placeholders = ", ".join(["%s"] * len(batch))
+        cursor.execute(
+            f"""
+            SELECT
+                rea.recipient_id,
+                cea.email_address
+            FROM recipient_email_addresses AS rea
+            JOIN recipients AS r ON r.id = rea.recipient_id
+            JOIN company_email_addresses AS cea
+                ON cea.id = rea.company_email_id
+                AND cea.company_id = r.company_id
+            WHERE rea.recipient_id IN ({placeholders})
+                AND cea.is_active = 1
+            ORDER BY rea.recipient_id, cea.id
+            """,
+            tuple(batch),
+        )
+        for row in cursor.fetchall() or []:
+            address = row.get("email_address")
+            if (
+                not isinstance(address, str)
+                or not is_valid_email_address(address.strip())
+            ):
+                continue
+            recipient_id = row["recipient_id"]
+            normalized = address.strip().casefold()
+            existing = {
+                value.casefold()
+                for value in addresses_by_recipient.setdefault(recipient_id, [])
+            }
+            if normalized not in existing:
+                addresses_by_recipient[recipient_id].append(address.strip())
+    return addresses_by_recipient
 
 
 def _attach_email_recipients(cursor, items):
@@ -394,7 +472,6 @@ def _attach_email_recipients(cursor, items):
                 id AS email_recipient_id,
                 company_id,
                 item_record_id,
-                email,
                 status AS email_recipient_status,
                 email_enabled AS email_recipient_enabled,
                 employee_id AS email_recipient_employee_id
@@ -408,6 +485,26 @@ def _attach_email_recipients(cursor, items):
             pair = (recipient["company_id"], recipient["item_record_id"])
             recipients_by_pair.setdefault(pair, []).append(recipient)
 
+    recipients = [
+        recipient
+        for candidates in recipients_by_pair.values()
+        for recipient in candidates
+    ]
+    addresses_by_recipient = _load_active_company_email_addresses(
+        cursor,
+        [recipient["email_recipient_id"] for recipient in recipients],
+    )
+    for recipient in recipients:
+        recipient["email_recipient_addresses"] = addresses_by_recipient.get(
+            recipient["email_recipient_id"],
+            [],
+        )
+        recipient["email_recipient_email"] = (
+            recipient["email_recipient_addresses"][0]
+            if recipient["email_recipient_addresses"]
+            else None
+        )
+
     for item in items:
         candidates = recipients_by_pair.get(
             (item.get("company_id"), item.get("item_record_id")),
@@ -417,6 +514,7 @@ def _attach_email_recipients(cursor, items):
             item.update({
                 "email_recipient_id": None,
                 "email_recipient_email": None,
+                "email_recipient_addresses": [],
                 "email_recipient_status": None,
                 "email_recipient_enabled": False,
                 "email_recipient_employee_id": None,
@@ -424,10 +522,10 @@ def _attach_email_recipients(cursor, items):
             continue
 
         def rank(recipient):
-            email = recipient.get("email")
-            valid_email = (
-                isinstance(email, str)
-                and is_valid_email_address(email.strip())
+            valid_email = any(
+                isinstance(address, str)
+                and is_valid_email_address(address.strip())
+                for address in recipient["email_recipient_addresses"]
             )
             active = recipient["email_recipient_status"] == "active"
             enabled = _database_boolean(
@@ -446,7 +544,8 @@ def _attach_email_recipients(cursor, items):
         selected = min(candidates, key=rank)
         item.update({
             "email_recipient_id": selected["email_recipient_id"],
-            "email_recipient_email": selected.get("email"),
+            "email_recipient_email": selected["email_recipient_email"],
+            "email_recipient_addresses": selected["email_recipient_addresses"],
             "email_recipient_status": selected["email_recipient_status"],
             "email_recipient_enabled": _database_boolean(
                 selected["email_recipient_enabled"],
@@ -702,7 +801,13 @@ def get_upcoming_reminders(filters):
         connection.close()
 
 
-def _get_due_reminders(cursor, now, timezone_name):
+def _get_due_reminders(
+    cursor,
+    now,
+    timezone_name,
+    *,
+    include_email_recipients=True,
+):
     now = as_local_datetime(now)
     cursor.execute(
         """
@@ -769,7 +874,8 @@ def _get_due_reminders(cursor, now, timezone_name):
         (expiry_horizon,),
     )
     items = cursor.fetchall() or []
-    _attach_email_recipients(cursor, items)
+    if include_email_recipients:
+        _attach_email_recipients(cursor, items)
     cursor.execute(
         "SELECT channel, enabled, subject, body FROM notification_templates"
     )
@@ -2062,6 +2168,7 @@ def run_slack_scheduler(
             cursor,
             local_now_naive,
             timezone_name,
+            include_email_recipients=False,
         )
         missed_due = []
         existing_cycles = {}
@@ -2733,7 +2840,6 @@ def _get_email_retry_candidates(cursor):
             rr.interval_value,
             rr.enabled AS rule_enabled,
             r.id AS matched_recipient_id,
-            r.email AS current_email,
             r.status AS recipient_status,
             r.email_enabled AS recipient_email_enabled
         FROM reminder_log AS rl
@@ -2771,7 +2877,15 @@ def _get_email_retry_candidates(cursor):
         (EMAIL_MAX_ATTEMPTS,),
     )
     candidates = cursor.fetchall()
+    addresses_by_recipient = _load_active_company_email_addresses(
+        cursor,
+        [candidate["matched_recipient_id"] for candidate in candidates],
+    )
     for candidate in candidates:
+        candidate["current_email_addresses"] = addresses_by_recipient.get(
+            candidate["matched_recipient_id"],
+            [],
+        )
         candidate["next_retry_at"] = (
             candidate["attempted_at"] + EMAIL_RETRY_DELAY
         )
@@ -2936,7 +3050,7 @@ def _reserve_email_retry(cursor, candidate, run_id, reserved_at):
         """,
         (
             run_id,
-            candidate["current_email"].strip(),
+            candidate["current_email_addresses"][0],
             candidate["reminder_log_id"],
             candidate["retry_count"],
         ),
@@ -3080,20 +3194,18 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
 def _email_error_details(error):
     code = str((error or {}).get("code") or "email_delivery_failed")
     details = {
-        "network_error": "Unable to reach the Brevo email API.",
-        "timeout": "The Brevo email API request timed out.",
-        "rate_limited": "Brevo rate limit exceeded.",
-        "provider_unavailable": (
-            "Brevo email service is temporarily unavailable."
-        ),
-        "provider_bad_request": "Brevo rejected the email request.",
-        "provider_authentication_failed": (
-            "Brevo API authentication or permission failed."
-        ),
-        "provider_error": "Brevo email API rejected the request.",
+        "network_error": "Unable to reach the SMTP server.",
+        "timeout": "The SMTP server connection timed out.",
+        "rate_limited": "The SMTP server is temporarily rate limited.",
+        "provider_unavailable": "The SMTP server is temporarily unavailable.",
+        "provider_bad_request": "The SMTP server rejected the email request.",
+        "provider_authentication_failed": "SMTP authentication failed.",
+        "provider_error": "The SMTP server rejected the email request.",
+        "recipient_rejected": "The SMTP server refused a recipient.",
+        "tls_error": "A secure connection to the SMTP server failed.",
         "configuration_error": "Email delivery configuration is invalid.",
-        "recipient_email_missing": "Recipient email is missing.",
-        "recipient_email_invalid": "Recipient email is invalid.",
+        "recipient_email_missing": "A selected recipient email address is missing.",
+        "recipient_email_invalid": "A selected recipient email address is invalid.",
         "recipient_inactive": "The email recipient is inactive.",
         "recipient_email_disabled": "Email is disabled for the recipient.",
         "email_disabled": "Email delivery is disabled.",
@@ -3112,6 +3224,79 @@ def _is_retryable_email_error(error):
     }
 
 
+def _email_retry_pending_addresses(email_addresses, delivery):
+    if not isinstance(email_addresses, list) or not email_addresses:
+        return None
+    if not isinstance(delivery, dict):
+        return None
+
+    reserved_by_address = {}
+    for address in email_addresses:
+        if (
+            not isinstance(address, str)
+            or not is_valid_email_address(address.strip())
+        ):
+            return None
+        reserved_by_address.setdefault(address.strip().casefold(), address.strip())
+
+    has_delivered_outcomes = "delivered_addresses" in delivery
+    has_failed_outcomes = "failed_addresses" in delivery
+    if not has_delivered_outcomes and not has_failed_outcomes:
+        return None
+
+    def normalized_outcomes(key, present):
+        if not present:
+            return None
+        values = delivery[key]
+        if not isinstance(values, list):
+            return None
+        normalized = set()
+        for address in values:
+            if (
+                not isinstance(address, str)
+                or not is_valid_email_address(address.strip())
+            ):
+                return None
+            value = address.strip().casefold()
+            if value not in reserved_by_address:
+                return None
+            normalized.add(value)
+        return normalized
+
+    delivered = normalized_outcomes(
+        "delivered_addresses",
+        has_delivered_outcomes,
+    )
+    failed = normalized_outcomes("failed_addresses", has_failed_outcomes)
+    if (
+        (has_delivered_outcomes and delivered is None)
+        or (has_failed_outcomes and failed is None)
+        or (
+            delivered is not None
+            and failed is not None
+            and delivered.intersection(failed)
+        )
+    ):
+        return None
+
+    if delivered is not None:
+        return [
+            address
+            for normalized, address in reserved_by_address.items()
+            if normalized not in delivered
+        ]
+
+    logger.warning(
+        "SMTP response omitted delivered-address outcomes; "
+        "retrying only explicitly failed recipients."
+    )
+    return [
+        address
+        for normalized, address in reserved_by_address.items()
+        if normalized in failed
+    ]
+
+
 def _record_email_attempt(
     cursor,
     *,
@@ -3125,18 +3310,69 @@ def _record_email_attempt(
     item = reservation["item"]
     rule = reservation["rule"]
     attempt_number = reservation["attempt_number"]
-    success = bool(delivery.get("success"))
+    if not isinstance(delivery, dict):
+        delivery = {}
+    delivery_error = delivery.get("error")
+    if not isinstance(delivery_error, dict):
+        delivery_error = None
+    success_value = delivery.get("success")
+    success = success_value is True
+    malformed_result = (
+        not isinstance(success_value, bool)
+        or delivery.get("channel") != "email"
+    )
     error_message, error_code = (
         (None, None)
         if success
-        else _email_error_details(delivery.get("error"))
+        else _email_error_details(delivery_error)
     )
+    email_addresses = reservation.get("email_addresses", [])
+    if success:
+        pending_email_addresses = _email_retry_pending_addresses(
+            email_addresses,
+            delivery,
+        )
+        outcome_error = (
+            malformed_result
+            or pending_email_addresses is None
+            or bool(pending_email_addresses)
+            or delivery_error is not None
+        )
+        if outcome_error:
+            success = False
+            pending_email_addresses = []
+            error_message = EMAIL_DELIVERY_OUTCOME_UNAVAILABLE
+            error_code = "delivery_outcome_unavailable"
+    else:
+        pending_email_addresses = _email_retry_pending_addresses(
+            email_addresses,
+            delivery,
+        )
+        outcome_error = (
+            malformed_result
+            or pending_email_addresses is None
+            or not pending_email_addresses
+        )
+        if outcome_error:
+            pending_email_addresses = []
+            error_message = EMAIL_DELIVERY_OUTCOME_UNAVAILABLE
+            error_code = "delivery_outcome_unavailable"
+
     retryable = (
         not success
+        and not outcome_error
         and attempt_number < EMAIL_MAX_ATTEMPTS
-        and _is_retryable_email_error(delivery.get("error"))
+        and _is_retryable_email_error(delivery_error)
     )
     status = "sent" if success else "retrying" if retryable else "failed"
+    message_snapshot = _email_message_snapshot(
+        reservation["message"]["subject"],
+        reservation["message"]["text_body"],
+        reservation["message"].get("html_body"),
+        pending_email_addresses=pending_email_addresses,
+        company_id=item.get("company_id"),
+        smtp_config_prefix=item.get("email_smtp_prefix"),
+    )
 
     cursor.execute(
         """
@@ -3178,8 +3414,10 @@ def _record_email_attempt(
             completed_at if success else None,
             attempt_number,
             error_message,
-            reservation["email_address"],
-            reservation["message_snapshot"],
+            pending_email_addresses[0]
+            if pending_email_addresses
+            else reservation["email_address"],
+            message_snapshot,
             reservation["reminder_log_id"],
         ),
     )
@@ -3230,16 +3468,27 @@ def _mark_email_retry_failed(cursor, candidate, reason):
     return cursor.rowcount == 1
 
 
-def _email_message_snapshot(subject, text_body, html_body):
-    return json.dumps(
-        {
-            "subject": subject,
-            "text_body": text_body,
-            "html_body": html_body,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+def _email_message_snapshot(
+    subject,
+    text_body,
+    html_body,
+    *,
+    pending_email_addresses=None,
+    company_id=None,
+    smtp_config_prefix=None,
+):
+    snapshot = {
+        "subject": subject,
+        "text_body": text_body,
+        "html_body": html_body,
+    }
+    if pending_email_addresses is not None:
+        snapshot["pending_email_addresses"] = list(pending_email_addresses)
+    if company_id is not None:
+        snapshot["company_id"] = company_id
+    if smtp_config_prefix is not None:
+        snapshot["smtp_config_prefix"] = smtp_config_prefix
+    return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
 
 
 def _decode_email_message_snapshot(value):
@@ -3257,6 +3506,30 @@ def _decode_email_message_snapshot(value):
         str,
     ):
         return None
+    if "company_id" in snapshot and (
+        isinstance(snapshot["company_id"], bool)
+        or not isinstance(snapshot["company_id"], int)
+        or snapshot["company_id"] < 1
+    ):
+        return None
+    if "smtp_config_prefix" in snapshot:
+        smtp_config_prefix = snapshot["smtp_config_prefix"]
+        if (
+            not isinstance(smtp_config_prefix, str)
+            or smtp_config_prefix not in {"COMPANY_1", "COMPANY_2"}
+        ):
+            return None
+    if "pending_email_addresses" in snapshot:
+        pending = snapshot["pending_email_addresses"]
+        if not isinstance(pending, list) or any(
+            not isinstance(address, str)
+            or not is_valid_email_address(address)
+            for address in pending
+        ):
+            return None
+        snapshot["pending_email_addresses"] = list(dict.fromkeys(
+            address.casefold() for address in pending
+        ))
     return snapshot
 
 
@@ -3270,8 +3543,14 @@ def run_email_scheduler(
 ):
     if run_type not in {"manual", "automatic"}:
         raise ValueError("run_type must be 'manual' or 'automatic'.")
-    email_configuration = get_email_configuration()
-    if not email_configuration.enabled:
+    try:
+        email_enabled = is_email_delivery_enabled()
+    except EmailConfigurationError:
+        logger.warning(
+            "Email scheduler could not read the EMAIL_ENABLED setting."
+        )
+        return None
+    if not email_enabled:
         return None
 
     connection = _get_connection()
@@ -3381,10 +3660,13 @@ def run_email_scheduler(
             (item, rule, reason)
             for item, rule in due
             if (
-                reason := _email_ineligibility_reason(
-                    item,
-                    email_template,
-                    application_email_enabled,
+                reason := (
+                    _email_ineligibility_reason(
+                        item,
+                        email_template,
+                        application_email_enabled,
+                    )
+                    or _email_smtp_configuration_reason(item)
                 )
             )
         ]
@@ -3482,6 +3764,8 @@ def run_email_scheduler(
                 email_template,
                 application_email_enabled,
             )
+            if reason is None:
+                reason = _email_smtp_configuration_reason(item)
             if reason:
                 continue
 
@@ -3507,17 +3791,21 @@ def run_email_scheduler(
                 reminder_name=rule["name"],
                 reminder_interval=rule["name"],
             )
+            email_addresses = item["email_recipient_addresses"]
             message_snapshot = _email_message_snapshot(
                 subject,
                 text_body,
                 html_body,
+                pending_email_addresses=email_addresses,
+                company_id=item["company_id"],
+                smtp_config_prefix=item["email_smtp_prefix"],
             )
             scheduled_at = _scheduled_datetime(
                 item["expiry_date"],
                 rule["interval_unit"],
                 rule["interval_value"],
             )
-            email_address = item["email_recipient_email"].strip()
+            email_address = email_addresses[0]
             eligible_reminders += 1
             reservation, skip_reason = _reserve_email_reminder(
                 cursor,
@@ -3546,6 +3834,7 @@ def run_email_scheduler(
                 "item": item,
                 "rule": rule,
                 "email_address": email_address,
+                "email_addresses": email_addresses,
                 "message_snapshot": message_snapshot,
                 "message": {
                     "subject": subject,
@@ -3564,6 +3853,65 @@ def run_email_scheduler(
                     "reason": paused_reason,
                 })
                 continue
+            message = _decode_email_message_snapshot(
+                candidate.get("message_snapshot")
+            )
+            retry_review_reason = None
+            if message is not None and not {
+                "pending_email_addresses",
+                "company_id",
+                "smtp_config_prefix",
+            }.issubset(message):
+                retry_review_reason = (
+                    "Retry paused because this legacy message snapshot lacks "
+                    "company SMTP or per-address delivery data; manual review "
+                    "is required."
+                )
+            elif (
+                message is not None
+                and message["company_id"] != candidate["company_id"]
+            ):
+                retry_review_reason = (
+                    "Retry paused because the reminder company changed; "
+                    "manual review is required."
+                )
+            elif message is not None:
+                try:
+                    current_smtp_prefix = get_company_smtp_prefix(
+                        candidate["company_id"]
+                    )
+                except EmailConfigurationError:
+                    current_smtp_prefix = None
+                if current_smtp_prefix != message["smtp_config_prefix"]:
+                    retry_review_reason = (
+                        "Retry paused because the company SMTP mapping changed; "
+                        "manual review is required."
+                    )
+            if retry_review_reason:
+                logger.warning(
+                    "Skipping email retry requiring manual review "
+                    "(reminder_log_id=%s).",
+                    candidate["reminder_log_id"],
+                )
+                skipped_reminders.append({
+                    "itemId": candidate["item_record_id"],
+                    "itemName": candidate["item_name"],
+                    "ruleName": candidate["rule_name"],
+                    "reason": retry_review_reason,
+                })
+                continue
+
+            current_email_addresses = candidate["current_email_addresses"]
+            if (
+                message is not None
+                and "pending_email_addresses" in message
+            ):
+                pending_addresses = set(message["pending_email_addresses"])
+                current_email_addresses = [
+                    address for address in current_email_addresses
+                    if address.casefold() in pending_addresses
+                ]
+            candidate["current_email_addresses"] = current_email_addresses
             item = {
                 "item_record_id": candidate["item_record_id"],
                 "item_id": candidate["item_id"],
@@ -3573,7 +3921,12 @@ def run_email_scheduler(
                 "expiry_date": candidate["expiry_date"],
                 "renewal_cycle_id": candidate["renewal_cycle_id"],
                 "email_recipient_id": candidate["matched_recipient_id"],
-                "email_recipient_email": candidate["current_email"],
+                "email_recipient_addresses": candidate["current_email_addresses"],
+                "email_recipient_email": (
+                    candidate["current_email_addresses"][0]
+                    if candidate["current_email_addresses"]
+                    else None
+                ),
                 "email_recipient_status": candidate["recipient_status"],
                 "email_recipient_enabled": candidate["recipient_email_enabled"],
                 "email_recipient_employee_id": candidate["employee_id"],
@@ -3604,21 +3957,24 @@ def run_email_scheduler(
                     email_template,
                     application_email_enabled,
                 )
-            current_email = candidate.get("current_email")
-            if reason is None and (
-                not isinstance(current_email, str)
-                or not is_valid_email_address(current_email.strip())
-            ):
-                reason = (
-                    "Retry cancelled because the current recipient email "
-                    "is no longer available."
-                )
-            message = _decode_email_message_snapshot(
-                candidate.get("message_snapshot")
-            )
+                if reason is None:
+                    reason = _email_smtp_configuration_reason(item)
             if reason is None and message is None:
                 reason = "Retry cancelled because the message snapshot is invalid."
             if reason:
+                if (
+                    reason == EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE
+                    or not is_email_delivery_configured(
+                        candidate["company_id"]
+                    )
+                ):
+                    skipped_reminders.append({
+                        "itemId": item["item_record_id"],
+                        "itemName": item["item_name"],
+                        "ruleName": rule["name"],
+                        "reason": reason,
+                    })
+                    continue
                 if _mark_email_retry_failed(cursor, candidate, reason):
                     email_failed += 1
                 skipped_reminders.append({
@@ -3650,7 +4006,8 @@ def run_email_scheduler(
                 ),
                 "item": item,
                 "rule": rule,
-                "email_address": current_email.strip(),
+                "email_address": current_email_addresses[0],
+                "email_addresses": current_email_addresses,
                 "message_snapshot": candidate["message_snapshot"],
                 "message": message,
                 "timezone_name": candidate["timezone_snapshot"],
@@ -3667,9 +4024,13 @@ def run_email_scheduler(
             ).replace(tzinfo=None)
             delivery = send_email_message(
                 {
-                    "email": reservation["email_address"],
+                    "email_addresses": reservation["email_addresses"],
                     "status": "active",
                     "email_enabled": True,
+                    "company_id": reservation["item"]["company_id"],
+                    "smtp_config_prefix": reservation["item"][
+                        "email_smtp_prefix"
+                    ],
                 },
                 reservation["message"]["subject"],
                 reservation["message"]["text_body"],

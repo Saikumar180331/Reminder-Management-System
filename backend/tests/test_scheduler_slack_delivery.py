@@ -559,6 +559,14 @@ class QuerySequenceCursor:
         return self.result
 
 
+class EmailAssociationGuardCursor(QuerySequenceCursor):
+    def execute(self, query, params=()):
+        sql = " ".join(query.lower().split())
+        if "from recipient_email_addresses as rea" in sql:
+            raise RuntimeError("Email association query must not run for Slack.")
+        super().execute(query, params)
+
+
 def due_reminders(
     *,
     recipient_status="active",
@@ -718,7 +726,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                         slack_recipient_id=slack_recipient_id,
                         expiry_date=expiry_date,
                     ),
-                ):
+                ) as due_query:
                     with patch.object(
                         scheduler_model,
                         "send_slack_message",
@@ -738,6 +746,13 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                             run_type=run_type,
                             include_new_due=include_new_due,
                         )
+                        if due_query.called:
+                            self.assertFalse(
+                                due_query.call_args.kwargs.get(
+                                    "include_email_recipients",
+                                    True,
+                                )
+                            )
         return result, fake_cursor, send
 
     def test_success_records_provider_message_id(self):
@@ -1048,6 +1063,35 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             ),
             datetime(2026, 12, 3, 13, 0),
         )
+
+    def test_due_lookup_skips_email_associations_for_slack(self):
+        rule = {
+            "id": 3,
+            "rule_code": "EXPIRY_DAY",
+            "name": "On Expiry Date",
+            "interval_unit": "days",
+            "interval_value": 0,
+        }
+        item = {
+            "item_record_id": 11,
+            "company_id": 3,
+            "expiry_date": datetime(2026, 12, 3, 13, 0),
+        }
+        cursor = EmailAssociationGuardCursor([
+            [rule],
+            [item],
+            [{"channel": "slack", "enabled": 1, "body": "expiry"}],
+        ])
+
+        items, _rules, _templates, _due = scheduler_model._get_due_reminders(
+            cursor,
+            datetime(2026, 12, 3, 13, 0),
+            "America/New_York",
+            include_email_recipients=False,
+        )
+
+        self.assertEqual(items, [item])
+        self.assertEqual(len(cursor.queries), 3)
 
     def test_slack_due_selection_keeps_rules_before_item_creation_eligible(self):
         zone = ZoneInfo("America/New_York")

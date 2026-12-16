@@ -1,12 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
-import { Mail, Plus, Trash2, X } from "lucide-react";
-import { createPortal } from "react-dom";
-import { getCompanies } from "../../../services/recipientApiService";
+import { useEffect, useState } from "react";
 import {
+  Check,
+  Mail,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X
+} from "lucide-react";
+import { createPortal } from "react-dom";
+import {
+  addCompanyEmailAddress,
+  getCompanies,
   getCompanyEmailAddresses,
-  isValidEmailAddress,
-  saveCompanyEmailAddresses
-} from "../../../services/companyEmailDraftService";
+  setCompanyEmailAddressActive,
+  updateCompanyEmailAddress
+} from "../../../services/recipientApiService";
+import { isValidEmailAddress } from "../../../services/companyEmailDraftService";
 
 function EmailConfigurationModal({
   initialCompanyId = "",
@@ -17,27 +27,26 @@ function EmailConfigurationModal({
   const [companiesLoading, setCompaniesLoading] = useState(true);
   const [companiesError, setCompaniesError] = useState("");
   const [companyId, setCompanyId] = useState("");
-  const [addressOverride, setAddressOverride] = useState(null);
+  const [addressReloadKey, setAddressReloadKey] = useState(0);
+  const [addressState, setAddressState] = useState({
+    companyId: "",
+    reloadKey: -1,
+    addresses: [],
+    loading: false,
+    error: ""
+  });
   const [newAddress, setNewAddress] = useState("");
+  const [editingAddressId, setEditingAddressId] = useState("");
+  const [editingAddress, setEditingAddress] = useState("");
   const [error, setError] = useState("");
-  const { savedAddresses, draftError } = useMemo(() => {
-    try {
-      return {
-        savedAddresses: getCompanyEmailAddresses(companyId),
-        draftError: ""
-      };
-    } catch (loadError) {
-      return {
-        savedAddresses: [],
-        draftError: loadError instanceof Error
-          ? loadError.message
-          : "Unable to load email address drafts."
-      };
-    }
-  }, [companyId]);
-  const addresses = addressOverride?.companyId === companyId
-    ? addressOverride.addresses
-    : savedAddresses;
+  const [saving, setSaving] = useState(false);
+  const addressesMatch =
+    addressState.companyId === companyId &&
+    addressState.reloadKey === addressReloadKey;
+  const addresses = addressesMatch ? addressState.addresses : [];
+  const addressesLoading = Boolean(companyId) &&
+    (!addressesMatch || addressState.loading);
+  const addressesError = addressesMatch ? addressState.error : "";
 
   useEffect(() => {
     let active = true;
@@ -77,6 +86,46 @@ function EmailConfigurationModal({
   }, [initialCompanyId]);
 
   useEffect(() => {
+    let active = true;
+
+    if (!companyId) {
+      return () => {
+        active = false;
+      };
+    }
+
+    getCompanyEmailAddresses(companyId, { includeInactive: true })
+      .then(result => {
+        if (active) {
+          setAddressState({
+            companyId,
+            reloadKey: addressReloadKey,
+            addresses: result,
+            loading: false,
+            error: ""
+          });
+        }
+      })
+      .catch(loadError => {
+        if (active) {
+          setAddressState({
+            companyId,
+            reloadKey: addressReloadKey,
+            addresses: [],
+            loading: false,
+            error: loadError instanceof Error
+              ? loadError.message
+              : "Unable to load company email addresses."
+          });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [companyId, addressReloadKey]);
+
+  useEffect(() => {
     const closeOnEscape = event => {
       if (event.key === "Escape") {
         onClose();
@@ -87,7 +136,12 @@ function EmailConfigurationModal({
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [onClose]);
 
-  const handleAddAddress = event => {
+  const refreshAfterChange = () => {
+    setAddressReloadKey(value => value + 1);
+    onAddressesChanged?.(companyId);
+  };
+
+  const handleAddAddress = async event => {
     event.preventDefault();
     const address = newAddress.trim().toLowerCase();
 
@@ -95,44 +149,78 @@ function EmailConfigurationModal({
       setError("Enter a valid email address.");
       return;
     }
-    if (addresses.some(existing => existing.toLowerCase() === address)) {
-      setError("This email address is already configured for the selected company.");
-      return;
-    }
 
-    const updatedAddresses = [...addresses, address];
+    setSaving(true);
     try {
-      saveCompanyEmailAddresses(companyId, updatedAddresses);
-      setAddressOverride({ companyId, addresses: updatedAddresses });
-      onAddressesChanged?.(companyId, updatedAddresses);
+      await addCompanyEmailAddress(companyId, address);
       setNewAddress("");
       setError("");
+      refreshAfterChange();
     } catch (saveError) {
       setError(
         saveError instanceof Error
           ? saveError.message
-          : "Unable to save the local email configuration."
+          : "Unable to add the company email address."
       );
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleDeleteAddress = address => {
-    if (!window.confirm(`Delete ${address} from this company email configuration?`)) {
+  const beginEditAddress = address => {
+    setEditingAddressId(address.id);
+    setEditingAddress(address.emailAddress);
+    setError("");
+  };
+
+  const handleUpdateAddress = async event => {
+    event.preventDefault();
+    const address = editingAddress.trim().toLowerCase();
+
+    if (!isValidEmailAddress(address)) {
+      setError("Enter a valid email address.");
       return;
     }
 
-    const updatedAddresses = addresses.filter(existing => existing !== address);
+    setSaving(true);
     try {
-      saveCompanyEmailAddresses(companyId, updatedAddresses);
-      setAddressOverride({ companyId, addresses: updatedAddresses });
-      onAddressesChanged?.(companyId, updatedAddresses);
+      await updateCompanyEmailAddress(editingAddressId, address);
+      setEditingAddressId("");
+      setEditingAddress("");
       setError("");
+      refreshAfterChange();
     } catch (saveError) {
       setError(
         saveError instanceof Error
           ? saveError.message
-          : "Unable to update the local email configuration."
+          : "Unable to update the company email address."
       );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSetAddressActive = async (address, active) => {
+    if (
+      !active &&
+      !window.confirm(`Deactivate ${address.emailAddress} for this company?`)
+    ) {
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await setCompanyEmailAddressActive(address.id, active);
+      setError("");
+      refreshAfterChange();
+    } catch (saveError) {
+      setError(
+        saveError instanceof Error
+          ? saveError.message
+          : "Unable to update the company email address."
+      );
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -170,8 +258,8 @@ function EmailConfigurationModal({
         </header>
 
         <p className="recipient-email-draft-note">
-          Addresses are stored in this browser only. They are not saved to the server
-          or used for email delivery; backend support is needed for shared company lists.
+          Company email addresses are saved on the server for recipient selection.
+          They are not used for email delivery.
         </p>
 
         {companiesLoading && (
@@ -197,6 +285,8 @@ function EmailConfigurationModal({
                 onChange={event => {
                   setCompanyId(event.target.value);
                   setNewAddress("");
+                  setEditingAddressId("");
+                  setEditingAddress("");
                   setError("");
                 }}
               >
@@ -213,6 +303,7 @@ function EmailConfigurationModal({
                 <label htmlFor="newCompanyEmail">Add email address</label>
                 <input
                   autoComplete="email"
+                  disabled={!companyId || saving}
                   id="newCompanyEmail"
                   placeholder="name@company.com"
                   type="email"
@@ -222,6 +313,7 @@ function EmailConfigurationModal({
               </div>
               <button
                 className="recipient-button recipient-button-primary"
+                disabled={!companyId || saving}
                 type="submit"
               >
                 <Plus size={17} />
@@ -229,30 +321,115 @@ function EmailConfigurationModal({
               </button>
             </form>
 
-            {(draftError || error) && (
-              <p className="recipient-field-error" role="alert">{draftError || error}</p>
+            {(addressesError || error) && (
+              <p className="recipient-field-error" role="alert">
+                {addressesError || error}{" "}
+                {addressesError && (
+                  <button
+                    type="button"
+                    onClick={() => setAddressReloadKey(value => value + 1)}
+                  >
+                    Retry
+                  </button>
+                )}
+              </p>
             )}
 
             <div className="recipient-email-address-list">
               <h3>Configured addresses</h3>
-              {addresses.length === 0 ? (
+              {addressesLoading ? (
+                <div className="recipient-inline-note" role="status">
+                  Loading company email addresses...
+                </div>
+              ) : addressesError ? null : addresses.length === 0 ? (
                 <div className="recipient-email-empty">
                   No email addresses are configured for this company yet.
                 </div>
               ) : (
                 <ul>
                   {addresses.map(address => (
-                    <li key={address}>
-                      <span className="recipient-email-address">{address}</span>
-                      <button
-                        aria-label={`Delete ${address}`}
-                        className="recipient-email-delete"
-                        type="button"
-                        onClick={() => handleDeleteAddress(address)}
-                      >
-                        <Trash2 size={16} />
-                        <span>Delete</span>
-                      </button>
+                    <li key={address.id}>
+                      {editingAddressId === address.id ? (
+                        <form
+                          className="recipient-email-edit-form"
+                          onSubmit={handleUpdateAddress}
+                        >
+                          <input
+                            autoComplete="email"
+                            aria-label={`Edit ${address.emailAddress}`}
+                            disabled={saving}
+                            type="email"
+                            value={editingAddress}
+                            onChange={event => setEditingAddress(event.target.value)}
+                          />
+                          <button
+                            aria-label={`Save ${address.emailAddress}`}
+                            className="recipient-email-action"
+                            disabled={saving}
+                            type="submit"
+                          >
+                            <Check size={15} />
+                            <span>Save</span>
+                          </button>
+                          <button
+                            aria-label="Cancel email address edit"
+                            className="recipient-email-action"
+                            disabled={saving}
+                            type="button"
+                            onClick={() => {
+                              setEditingAddressId("");
+                              setEditingAddress("");
+                              setError("");
+                            }}
+                          >
+                            <X size={15} />
+                            <span>Cancel</span>
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <span className="recipient-email-address">
+                            {address.emailAddress}
+                          </span>
+                          <span
+                            className={`recipient-email-status ${address.isActive ? "is-active" : "is-inactive"}`}
+                          >
+                            {address.isActive ? "Active" : "Inactive"}
+                          </span>
+                          <div className="recipient-email-row-actions">
+                            <button
+                              className="recipient-email-action"
+                              disabled={saving}
+                              type="button"
+                              onClick={() => beginEditAddress(address)}
+                            >
+                              <Pencil size={14} />
+                              <span>Edit</span>
+                            </button>
+                            {address.isActive ? (
+                              <button
+                                className="recipient-email-action recipient-email-action-danger"
+                                disabled={saving}
+                                type="button"
+                                onClick={() => handleSetAddressActive(address, false)}
+                              >
+                                <Trash2 size={15} />
+                                <span>Deactivate</span>
+                              </button>
+                            ) : (
+                              <button
+                                className="recipient-email-action recipient-email-action-primary"
+                                disabled={saving}
+                                type="button"
+                                onClick={() => handleSetAddressActive(address, true)}
+                              >
+                                <RotateCcw size={15} />
+                                <span>Reactivate</span>
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
                     </li>
                   ))}
                 </ul>

@@ -14,6 +14,7 @@ from routes.auth import auth
 from routes.activity_log_routes import activity_log_bp
 from routes.calendar_routes import calendar_bp
 from routes.company_routes import company_bp
+from routes.company_email_routes import company_email_bp
 from routes.dashboard_routes import dashboard_bp
 from routes.employee_routes import employee_bp
 from routes.item_routes import item_bp
@@ -182,6 +183,7 @@ def create_app():
     app.register_blueprint(activity_log_bp)
     app.register_blueprint(calendar_bp)
     app.register_blueprint(company_bp)
+    app.register_blueprint(company_email_bp)
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(employee_bp)
     app.register_blueprint(item_bp)
