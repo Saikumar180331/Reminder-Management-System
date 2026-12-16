@@ -641,32 +641,34 @@ function RecipientForm({
         <div className="recipient-form-grid recipient-email-fields">
           <div className="recipient-field">
             <label htmlFor="configurationEmail">Email Address</label>
-            <input
-              autoComplete="email"
-              id="configurationEmail"
-              name="email"
-              placeholder="recipient@gmail.com"
-              type="email"
-              value={form.email}
-              onChange={handleChange}
-            />
+            <div className="recipient-email-address-control">
+              <input
+                autoComplete="email"
+                id="configurationEmail"
+                name="email"
+                placeholder="recipient@gmail.com"
+                type="email"
+                value={form.email}
+                onChange={handleChange}
+              />
+              {selectedEmailAddresses.length > 0 && (
+                <ul className="recipient-selected-email-list" aria-label="Selected receiving email addresses">
+                  {selectedEmailAddresses.map(address => (
+                    <li key={address}>
+                      <span>{address}</span>
+                      <button
+                        aria-label={`Remove ${address}`}
+                        type="button"
+                        onClick={() => updateEmailSelection(address, false)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             {errors.email && <small className="recipient-field-error">{errors.email}</small>}
-            {selectedEmailAddresses.length > 0 && (
-              <ul className="recipient-selected-email-list" aria-label="Selected receiving email addresses">
-                {selectedEmailAddresses.map(address => (
-                  <li key={address}>
-                    <span>{address}</span>
-                    <button
-                      aria-label={`Remove ${address}`}
-                      type="button"
-                      onClick={() => updateEmailSelection(address, false)}
-                    >
-                      <X size={14} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
           </div>
           <div
             className="recipient-field recipient-email-dropdown-field"

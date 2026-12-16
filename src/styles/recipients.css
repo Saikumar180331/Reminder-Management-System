@@ -644,7 +644,45 @@
 
 .recipient-selected-email-list {
   display: flex;
+  flex: 1 1 100%;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.recipient-email-address-control {
+  align-items: center;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-height: 43px;
+  padding: 4px 8px;
+  transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.recipient-email-address-control:focus-within {
+  background: #fff;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgb(37 99 235 / 9%);
+}
+
+.recipient-email-address-control input {
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  flex: 1 1 100%;
+  min-height: 31px;
+  min-width: min(160px, 100%);
+  padding: 5px 4px;
+  width: auto;
+}
+
+.recipient-email-address-control input:focus {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 .recipient-selected-email-list li {
