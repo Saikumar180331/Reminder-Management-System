@@ -6,9 +6,11 @@ import {
   Mail,
   MessageSquare,
   Plus,
+  Settings2,
   UsersRound
 } from "lucide-react";
 import DeleteRecipient from "./components/DeleteRecipient";
+import EmailConfigurationModal from "./components/EmailConfigurationModal";
 import RecipientDetailsModal from "./components/RecipientDetailsModal";
 import RecipientFilters from "./components/RecipientFilters";
 import RecipientTable from "./components/RecipientTable";
@@ -35,6 +37,7 @@ function Recipients() {
   const [page, setPage] = useState(1);
   const [selectedRecipient, setSelectedRecipient] = useState(null);
   const [recipientToDelete, setRecipientToDelete] = useState(null);
+  const [emailConfigurationOpen, setEmailConfigurationOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const handledToast = useRef(false);
 
@@ -201,14 +204,24 @@ function Recipients() {
           <h1>Recipients &amp; Channels</h1>
           <p>Manage who receives reminders and how they are configured to receive them.</p>
         </div>
-        <button
-          className="recipient-button recipient-button-primary"
-          type="button"
-          onClick={() => navigate("/recipients/add")}
-        >
-          <Plus size={18} />
-          Add Recipient
-        </button>
+        <div className="recipient-header-actions">
+          <button
+            className="recipient-button recipient-button-secondary"
+            type="button"
+            onClick={() => setEmailConfigurationOpen(true)}
+          >
+            <Settings2 size={17} />
+            Email Configuration
+          </button>
+          <button
+            className="recipient-button recipient-button-primary"
+            type="button"
+            onClick={() => navigate("/recipients/add")}
+          >
+            <Plus size={18} />
+            Add Recipient
+          </button>
+        </div>
       </header>
 
       {loadError && (
@@ -292,6 +305,9 @@ function Recipients() {
       />
 
       <Toast onClose={() => setToast(null)} toast={toast} />
+      {emailConfigurationOpen && (
+        <EmailConfigurationModal onClose={() => setEmailConfigurationOpen(false)} />
+      )}
     </main>
   );
 }
