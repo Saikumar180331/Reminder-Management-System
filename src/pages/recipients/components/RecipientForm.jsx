@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
-import { Save, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronDown, Plus, Save, X } from "lucide-react";
 import ChannelPreferences from "./ChannelPreferences";
 import {
   getCompanies,
   getItemsForCompany
 } from "../../../services/recipientApiService";
 import {
+  getReceivingEmailSelections,
   getCompanyEmailAddresses,
-  isValidEmailAddress
+  isValidEmailAddress,
+  saveReceivingEmailSelections
 } from "../../../services/companyEmailDraftService";
 import { isEmployeeInactive } from "../../../services/recipientService";
+import EmailConfigurationModal from "./EmailConfigurationModal";
 
 function createInitialForm(recipient, employees) {
   if (!recipient) {
@@ -55,6 +58,45 @@ function createInitialForm(recipient, employees) {
   };
 }
 
+function getInitialEmailSelection(recipient) {
+  const companyId = String(recipient?.companyId || "");
+  const formKey = String(recipient?.id || "new-recipient");
+
+  try {
+    return {
+      companyId,
+      addresses: getReceivingEmailSelections(formKey, companyId),
+      error: ""
+    };
+  } catch (error) {
+    return {
+      companyId,
+      addresses: [],
+      error: error instanceof Error
+        ? error.message
+        : "Unable to restore the saved email selection."
+    };
+  }
+}
+
+function getCompanyEmailState(companyId) {
+  try {
+    return {
+      companyId: String(companyId || ""),
+      addresses: getCompanyEmailAddresses(companyId),
+      error: ""
+    };
+  } catch (error) {
+    return {
+      companyId: String(companyId || ""),
+      addresses: [],
+      error: error instanceof Error
+        ? error.message
+        : "Unable to load company email addresses."
+    };
+  }
+}
+
 function RecipientForm({
   employees,
   initialRecipient,
@@ -76,28 +118,29 @@ function RecipientForm({
   );
   const [itemsError, setItemsError] = useState("");
   const [itemReloadKey, setItemReloadKey] = useState(0);
-  const [emailSelection, setEmailSelection] = useState({
-    companyId: "",
-    addresses: []
-  });
+  const emailFormKey = String(initialRecipient?.id || "new-recipient");
+  const [emailSelection, setEmailSelection] = useState(
+    () => getInitialEmailSelection(initialRecipient)
+  );
+  const [emailSelectionError, setEmailSelectionError] = useState(
+    emailSelection.error
+  );
+  const [emailDropdownOpen, setEmailDropdownOpen] = useState(false);
+  const [emailConfigurationOpen, setEmailConfigurationOpen] = useState(false);
+  const [companyEmailState, setCompanyEmailState] = useState(
+    () => getCompanyEmailState(form.companyId)
+  );
+  const emailDropdownRef = useRef(null);
+  const currentCompanyEmailState = companyEmailState.companyId === form.companyId
+    ? companyEmailState
+    : getCompanyEmailState(form.companyId);
+  const availableEmailAddresses = currentCompanyEmailState.addresses;
+  const emailAddressError = currentCompanyEmailState.error;
   const selectedEmailAddresses = emailSelection.companyId === form.companyId
-    ? emailSelection.addresses
+    ? emailSelection.addresses.filter(address =>
+      availableEmailAddresses.includes(address)
+    )
     : [];
-  const { availableEmailAddresses, emailAddressError } = useMemo(() => {
-    try {
-      return {
-        availableEmailAddresses: getCompanyEmailAddresses(form.companyId),
-        emailAddressError: ""
-      };
-    } catch (error) {
-      return {
-        availableEmailAddresses: [],
-        emailAddressError: error instanceof Error
-          ? error.message
-          : "Unable to load company email address drafts."
-      };
-    }
-  }, [form.companyId]);
   const selectedEmployee = employees.find(
     employee => String(employee.id) === form.employeeId
   );
@@ -167,6 +210,21 @@ function RecipientForm({
     };
   }, [form.companyId, itemReloadKey]);
 
+  useEffect(() => {
+    if (!emailDropdownOpen) {
+      return undefined;
+    }
+
+    const closeOnOutsideClick = event => {
+      if (!emailDropdownRef.current?.contains(event.target)) {
+        setEmailDropdownOpen(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    return () => document.removeEventListener("pointerdown", closeOnOutsideClick);
+  }, [emailDropdownOpen]);
+
   const handleChange = event => {
     const { name, value } = event.target;
 
@@ -206,12 +264,42 @@ function RecipientForm({
 
   const handleCompanyChange = event => {
     const companyId = event.target.value;
+    let selectedAddresses = [];
+    let selectionError = "";
+    if (!form.companyId && companyId) {
+      try {
+        const availableAddresses = getCompanyEmailAddresses(companyId);
+        selectedAddresses = getReceivingEmailSelections(
+          emailFormKey,
+          companyId
+        ).filter(address => availableAddresses.includes(address));
+      } catch (error) {
+        selectionError = error instanceof Error
+          ? error.message
+          : "Unable to restore the saved email selection.";
+      }
+    }
+
     setForm(previous => ({
       ...previous,
       companyId,
       itemRecordId: ""
     }));
-    setEmailSelection({ companyId, addresses: [] });
+    setCompanyEmailState(getCompanyEmailState(companyId));
+    setEmailDropdownOpen(false);
+    setEmailSelection({ companyId, addresses: selectedAddresses });
+    setEmailSelectionError(selectionError);
+    if (companyId) {
+      try {
+        saveReceivingEmailSelections(emailFormKey, companyId, selectedAddresses);
+      } catch (error) {
+        setEmailSelectionError(
+          error instanceof Error
+            ? error.message
+            : "Unable to save the temporary email selection."
+        );
+      }
+    }
     setItems([]);
     setItemsError("");
     setItemsLoading(Boolean(companyId));
@@ -241,6 +329,62 @@ function RecipientForm({
       channels: { ...previous.channels, [channel]: enabled }
     }));
     setErrors(previous => ({ ...previous, channels: "" }));
+  };
+
+  const updateEmailSelection = (address, selected) => {
+    const nextAddresses = selected
+      ? [...selectedEmailAddresses, address]
+      : selectedEmailAddresses.filter(value => value !== address);
+    const nextSelection = {
+      companyId: form.companyId,
+      addresses: nextAddresses
+    };
+
+    setEmailSelection(nextSelection);
+    setEmailSelectionError("");
+    try {
+      saveReceivingEmailSelections(emailFormKey, form.companyId, nextAddresses);
+    } catch (error) {
+      setEmailSelectionError(
+        error instanceof Error
+          ? error.message
+          : "Unable to save the temporary email selection."
+      );
+    }
+  };
+
+  const handleConfiguredEmailsChanged = (companyId, addresses) => {
+    if (String(companyId) === String(form.companyId)) {
+      setCompanyEmailState({
+        companyId: String(companyId),
+        addresses,
+        error: ""
+      });
+    }
+    if (String(companyId) !== String(form.companyId)) {
+      return;
+    }
+
+    const filteredAddresses = selectedEmailAddresses.filter(address =>
+      addresses.includes(address)
+    );
+    if (filteredAddresses.length !== selectedEmailAddresses.length) {
+      const nextSelection = {
+        companyId: form.companyId,
+        addresses: filteredAddresses
+      };
+      setEmailSelection(nextSelection);
+      try {
+        saveReceivingEmailSelections(emailFormKey, form.companyId, filteredAddresses);
+        setEmailSelectionError("");
+      } catch (error) {
+        setEmailSelectionError(
+          error instanceof Error
+            ? error.message
+            : "Unable to update the temporary email selection."
+        );
+      }
+    }
   };
 
   const validate = () => {
@@ -284,7 +428,8 @@ function RecipientForm({
   };
 
   return (
-    <form className="recipient-form" onSubmit={handleSubmit} noValidate>
+    <>
+      <form className="recipient-form" onSubmit={handleSubmit} noValidate>
       <section className="recipient-form-section">
         <div className="recipient-form-section-heading">
           <div>
@@ -480,13 +625,20 @@ function RecipientForm({
       </section>
 
       <section className="recipient-form-section">
-        <div className="recipient-form-section-heading">
+        <div className="recipient-form-section-heading recipient-email-section-heading">
           <div>
             <h2>Email Configuration</h2>
-            <p>The existing email field remains connected to recipient saving.</p>
           </div>
+          <button
+            className="recipient-button recipient-button-secondary"
+            type="button"
+            onClick={() => setEmailConfigurationOpen(true)}
+          >
+            <Plus size={16} />
+            Add Email
+          </button>
         </div>
-        <div className="recipient-form-grid recipient-form-grid-two">
+        <div className="recipient-form-grid recipient-email-fields">
           <div className="recipient-field">
             <label htmlFor="configurationEmail">Email Address</label>
             <input
@@ -499,59 +651,15 @@ function RecipientForm({
               onChange={handleChange}
             />
             {errors.email && <small className="recipient-field-error">{errors.email}</small>}
-          </div>
-          <div className="recipient-field recipient-email-selection-field">
-            <label htmlFor="receivingEmailAddresses">
-              Select Receiving Email Addresses
-            </label>
-            <select
-              id="receivingEmailAddresses"
-              multiple
-              size={Math.min(Math.max(availableEmailAddresses.length, 2), 5)}
-              value={selectedEmailAddresses}
-              onChange={event => {
-                setEmailSelection({
-                  companyId: form.companyId,
-                  addresses: Array.from(
-                    event.target.selectedOptions,
-                    option => option.value
-                  )
-                });
-              }}
-              disabled={!form.companyId || availableEmailAddresses.length === 0}
-            >
-              {availableEmailAddresses.map(address => (
-                <option key={address} value={address}>{address}</option>
-              ))}
-            </select>
-            <small className="recipient-field-hint">
-              Hold Ctrl (Windows) or Command (Mac) to select multiple addresses.
-            </small>
-            {!form.companyId ? (
-              <small className="recipient-field-hint">Select a company to view its addresses.</small>
-            ) : availableEmailAddresses.length === 0 ? (
-              <small className="recipient-field-hint">
-                {emailAddressError ||
-                  "No addresses configured. Add browser-session drafts from Email Configuration on the Recipients page."}
-              </small>
-            ) : null}
-            {emailAddressError && availableEmailAddresses.length > 0 && (
-              <small className="recipient-field-error" role="alert">{emailAddressError}</small>
-            )}
             {selectedEmailAddresses.length > 0 && (
-              <ul className="recipient-selected-email-list" aria-label="Selected email addresses">
+              <ul className="recipient-selected-email-list" aria-label="Selected receiving email addresses">
                 {selectedEmailAddresses.map(address => (
                   <li key={address}>
                     <span>{address}</span>
                     <button
                       aria-label={`Remove ${address}`}
                       type="button"
-                      onClick={() => setEmailSelection(current => ({
-                        companyId: form.companyId,
-                        addresses: current.addresses.filter(
-                          selected => selected !== address
-                        )
-                      }))}
+                      onClick={() => updateEmailSelection(address, false)}
                     >
                       <X size={14} />
                     </button>
@@ -559,12 +667,76 @@ function RecipientForm({
                 ))}
               </ul>
             )}
-            <small className="recipient-email-draft-hint">
-              Selections are UI-only and are not saved with this recipient until backend
-              support is added.
+          </div>
+          <div
+            className="recipient-field recipient-email-dropdown-field"
+            ref={emailDropdownRef}
+          >
+            <label id="receivingEmailAddressesLabel">
+              Select Receiving Email Addresses
+            </label>
+            <button
+              aria-controls="receivingEmailAddressesOptions"
+              aria-expanded={emailDropdownOpen}
+              className="recipient-email-dropdown-trigger"
+              id="receivingEmailAddresses"
+              type="button"
+              onClick={() => setEmailDropdownOpen(open => !open)}
+            >
+              <span>
+                {selectedEmailAddresses.length
+                  ? `${selectedEmailAddresses.length} email address${selectedEmailAddresses.length === 1 ? "" : "es"} selected`
+                  : "Choose email addresses"}
+              </span>
+              <ChevronDown aria-hidden="true" size={17} />
+            </button>
+            {emailDropdownOpen && (
+              <div
+                aria-labelledby="receivingEmailAddressesLabel"
+                className="recipient-email-dropdown-menu"
+                id="receivingEmailAddressesOptions"
+                role="group"
+              >
+                {emailAddressError ? (
+                  <p className="recipient-field-error" role="alert">
+                    {emailAddressError}
+                  </p>
+                ) : !form.companyId ? (
+                  <p className="recipient-email-dropdown-empty">
+                    Select a company to view its configured addresses.
+                  </p>
+                ) : availableEmailAddresses.length === 0 ? (
+                  <p className="recipient-email-dropdown-empty">
+                    No addresses configured for this company. Use Add Email to add addresses.
+                  </p>
+                ) : (
+                  availableEmailAddresses.map(address => (
+                    <label className="recipient-email-option" key={address}>
+                      <input
+                        checked={selectedEmailAddresses.includes(address)}
+                        onChange={event =>
+                          updateEmailSelection(address, event.target.checked)
+                        }
+                        type="checkbox"
+                      />
+                      <span>{address}</span>
+                    </label>
+                  ))
+                )}
+              </div>
+            )}
+            <small className="recipient-field-hint">
+              Select one or multiple email addresses for this recipient.
             </small>
           </div>
         </div>
+        {emailSelectionError && (
+          <p className="recipient-field-error" role="alert">{emailSelectionError}</p>
+        )}
+        <small className="recipient-email-draft-hint">
+          Receiving address selections are stored locally for this form only. They are
+          not included in the backend recipient save and do not send email.
+        </small>
       </section>
 
       <ChannelPreferences
@@ -593,7 +765,15 @@ function RecipientForm({
           {saving ? "Saving..." : initialRecipient ? "Save Changes" : "Save Recipient"}
         </button>
       </div>
-    </form>
+      </form>
+      {emailConfigurationOpen && (
+        <EmailConfigurationModal
+          initialCompanyId={form.companyId}
+          onAddressesChanged={handleConfiguredEmailsChanged}
+          onClose={() => setEmailConfigurationOpen(false)}
+        />
+      )}
+    </>
   );
 }
 

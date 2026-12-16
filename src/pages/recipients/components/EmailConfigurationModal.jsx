@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Mail, Plus, Trash2, X } from "lucide-react";
+import { createPortal } from "react-dom";
 import { getCompanies } from "../../../services/recipientApiService";
 import {
   getCompanyEmailAddresses,
@@ -7,7 +8,11 @@ import {
   saveCompanyEmailAddresses
 } from "../../../services/companyEmailDraftService";
 
-function EmailConfigurationModal({ onClose }) {
+function EmailConfigurationModal({
+  initialCompanyId = "",
+  onAddressesChanged,
+  onClose
+}) {
   const [companies, setCompanies] = useState([]);
   const [companiesLoading, setCompaniesLoading] = useState(true);
   const [companiesError, setCompaniesError] = useState("");
@@ -41,7 +46,16 @@ function EmailConfigurationModal({ onClose }) {
       .then(result => {
         if (active) {
           setCompanies(result);
-          setCompanyId(result.length ? String(result[0].id) : "");
+          const preferredCompany = result.find(
+            company => String(company.id) === String(initialCompanyId)
+          );
+          setCompanyId(
+            preferredCompany
+              ? String(preferredCompany.id)
+              : result.length
+                ? String(result[0].id)
+                : ""
+          );
         }
       })
       .catch(loadError => {
@@ -60,7 +74,7 @@ function EmailConfigurationModal({ onClose }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [initialCompanyId]);
 
   useEffect(() => {
     const closeOnEscape = event => {
@@ -90,19 +104,20 @@ function EmailConfigurationModal({ onClose }) {
     try {
       saveCompanyEmailAddresses(companyId, updatedAddresses);
       setAddressOverride({ companyId, addresses: updatedAddresses });
+      onAddressesChanged?.(companyId, updatedAddresses);
       setNewAddress("");
       setError("");
     } catch (saveError) {
       setError(
         saveError instanceof Error
           ? saveError.message
-          : "Unable to save this browser-session draft."
+          : "Unable to save the local email configuration."
       );
     }
   };
 
   const handleDeleteAddress = address => {
-    if (!window.confirm(`Delete ${address} from this company email draft?`)) {
+    if (!window.confirm(`Delete ${address} from this company email configuration?`)) {
       return;
     }
 
@@ -110,17 +125,18 @@ function EmailConfigurationModal({ onClose }) {
     try {
       saveCompanyEmailAddresses(companyId, updatedAddresses);
       setAddressOverride({ companyId, addresses: updatedAddresses });
+      onAddressesChanged?.(companyId, updatedAddresses);
       setError("");
     } catch (saveError) {
       setError(
         saveError instanceof Error
           ? saveError.message
-          : "Unable to update this browser-session draft."
+          : "Unable to update the local email configuration."
       );
     }
   };
 
-  return (
+  return createPortal((
     <div
       className="recipient-modal-backdrop"
       onMouseDown={event => {
@@ -154,9 +170,8 @@ function EmailConfigurationModal({ onClose }) {
         </header>
 
         <p className="recipient-email-draft-note">
-          These addresses are browser-session drafts only. They are not saved to the
-          server or recipient records; backend support is needed for shared, persistent
-          company email lists.
+          Addresses are stored in this browser only. They are not saved to the server
+          or used for email delivery; backend support is needed for shared company lists.
         </p>
 
         {companiesLoading && (
@@ -228,7 +243,7 @@ function EmailConfigurationModal({ onClose }) {
                 <ul>
                   {addresses.map(address => (
                     <li key={address}>
-                      <a href={`mailto:${address}`}>{address}</a>
+                      <span className="recipient-email-address">{address}</span>
                       <button
                         aria-label={`Delete ${address}`}
                         className="recipient-email-delete"
@@ -247,7 +262,7 @@ function EmailConfigurationModal({ onClose }) {
         )}
       </section>
     </div>
-  );
+  ), document.body);
 }
 
 export default EmailConfigurationModal;
