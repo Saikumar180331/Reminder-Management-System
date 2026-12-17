@@ -370,11 +370,24 @@ class RecipientRouteTests(unittest.TestCase):
         self.authenticate()
         token = self.csrf_token()
 
-        with patch.object(
-            recipient_routes,
-            "update_recipient",
-            return_value={"id": "1", "employee_id": None},
-        ) as update:
+        with (
+            patch.object(
+                recipient_routes,
+                "get_recipient_by_id",
+                return_value={
+                    "id": "1",
+                    "company_id": 2,
+                    "email_enabled": False,
+                    "email": None,
+                    "company_email_ids": [],
+                },
+            ),
+            patch.object(
+                recipient_routes,
+                "update_recipient",
+                return_value={"id": "1", "employee_id": None},
+            ) as update,
+        ):
             response = self.client.put(
                 "/api/recipients/1",
                 json={
@@ -481,6 +494,37 @@ class RecipientRouteTests(unittest.TestCase):
                 json={
                     "email_enabled": True,
                     "company_email_ids": [],
+                },
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("company email address", response.get_json()["message"])
+        update.assert_not_called()
+
+    def test_update_rejects_company_change_without_replacing_email_associations(self):
+        self.authenticate()
+        token = self.csrf_token()
+
+        with (
+            patch.object(
+                recipient_routes,
+                "get_recipient_by_id",
+                return_value={
+                    "id": "1",
+                    "company_id": 2,
+                    "email_enabled": True,
+                    "email": None,
+                    "company_email_ids": ["51"],
+                },
+            ),
+            patch.object(recipient_routes, "update_recipient") as update,
+        ):
+            response = self.client.put(
+                "/api/recipients/1",
+                json={
+                    "company_id": 3,
+                    "item_record_id": 11,
                 },
                 headers={"X-CSRFToken": token},
             )

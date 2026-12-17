@@ -39,6 +39,41 @@ class ActivityLogModelTests(unittest.TestCase):
             },
         )
 
+    def test_email_skip_diagnostics_are_sanitized(self):
+        details = _sanitize_details({
+            "application_email_enabled": True,
+            "catch_up_window_minutes": 1440,
+            "skipped_reasons": [
+                "No active recipient is assigned.",
+                {"unexpected": "discard this"},
+            ],
+            "skipped_reminders": [
+                {
+                    "itemId": 12,
+                    "itemName": "Certificate",
+                    "ruleName": "30 Day",
+                    "reason": "Email is disabled.",
+                    "recipient_snapshot": "private@example.com",
+                },
+                "unexpected",
+            ],
+        })
+
+        self.assertEqual(
+            details,
+            {
+                "application_email_enabled": True,
+                "catch_up_window_minutes": 1440,
+                "skipped_reasons": ["No active recipient is assigned."],
+                "skipped_reminders": [{
+                    "itemId": 12,
+                    "itemName": "Certificate",
+                    "ruleName": "30 Day",
+                    "reason": "Email is disabled.",
+                }],
+            },
+        )
+
     def test_event_query_does_not_read_sensitive_reminder_payloads(self):
         for field in (
             "message_snapshot",

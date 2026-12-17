@@ -371,7 +371,13 @@ def edit_recipient(recipient_id):
     try:
         fields = _validate_update_payload(request.get_json(silent=True))
         if (
-            {"email", "email_enabled", COMPANY_EMAIL_IDS_FIELD}
+            {
+                "email",
+                "email_enabled",
+                "company_id",
+                "item_record_id",
+                COMPANY_EMAIL_IDS_FIELD,
+            }
             & fields.keys()
         ):
             existing_recipient = get_recipient_by_id(recipient_id)
@@ -380,12 +386,20 @@ def edit_recipient(recipient_id):
                     "success": False,
                     "message": "Recipient not found.",
                 }), 404
+            effective_company_email_ids = fields.get(
+                COMPANY_EMAIL_IDS_FIELD,
+                existing_recipient.get("company_email_ids"),
+            )
+            if (
+                "company_id" in fields
+                and int(fields["company_id"])
+                != int(existing_recipient["company_id"])
+                and COMPANY_EMAIL_IDS_FIELD not in fields
+            ):
+                effective_company_email_ids = []
             _validate_email_channel(
                 fields.get("email_enabled", existing_recipient["email_enabled"]),
-                fields.get(
-                    COMPANY_EMAIL_IDS_FIELD,
-                    existing_recipient.get("company_email_ids"),
-                ),
+                effective_company_email_ids,
                 existing_recipient.get("company_email_ids"),
             )
         recipient = update_recipient(

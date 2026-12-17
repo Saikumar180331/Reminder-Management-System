@@ -313,6 +313,8 @@ def _validate_company_email_ids(
     company_email_ids,
     *,
     existing_ids=(),
+    email_enabled=False,
+    recipient_status="active",
 ):
     if not isinstance(company_email_ids, (list, tuple)):
         raise InvalidCompanyEmailSelectionError(
@@ -357,6 +359,16 @@ def _validate_company_email_ids(
             raise InvalidCompanyEmailSelectionError(
                 "Inactive company email addresses cannot be selected."
             )
+
+    if email_enabled and recipient_status != "inactive" and not any(
+        bool(records[email_id]["is_active"])
+        for email_id in normalized_ids
+        if email_id in records
+    ):
+        raise InvalidCompanyEmailSelectionError(
+            "At least one active company email address is required "
+            "when Email is enabled."
+        )
 
     return normalized_ids
 
@@ -445,6 +457,8 @@ def create_recipient(company_id, item_record_id, employee_id, fields, admin_id=N
             cursor,
             company_id,
             fields.get("company_email_ids", []),
+            email_enabled=bool(fields.get("email_enabled", True)),
+            recipient_status=fields.get("status", "active"),
         )
 
         placeholders = ", ".join(["%s"] * len(columns))
@@ -549,6 +563,16 @@ def update_recipient(recipient_id, fields, admin_id=None):
                     target_company_id,
                     selected_email_ids,
                     existing_ids=existing_email_ids,
+                    email_enabled=bool(
+                        fields.get(
+                            "email_enabled",
+                            existing_recipient["email_enabled"],
+                        )
+                    ),
+                    recipient_status=fields.get(
+                        "status",
+                        existing_recipient["status"],
+                    ),
                 )
         elif company_changed:
             selected_email_ids = []

@@ -85,6 +85,10 @@ _SAFE_DETAIL_KEYS = {
     "theme",
     "timezone",
     "timezone_snapshot",
+    "application_email_enabled",
+    "catch_up_window_minutes",
+    "skipped_reasons",
+    "skipped_reminders",
 }
 
 
@@ -273,6 +277,31 @@ def _sanitize_details(value):
                     for entry in detail
                     if isinstance(entry, str)
                 ][:30]
+        elif key == "skipped_reasons":
+            if isinstance(detail, list):
+                safe_details[key] = [
+                    entry[:500]
+                    for entry in detail
+                    if isinstance(entry, str)
+                ][:100]
+        elif key == "skipped_reminders":
+            if isinstance(detail, list):
+                sanitized = []
+                for entry in detail[:100]:
+                    if not isinstance(entry, dict):
+                        continue
+                    reminder = {}
+                    for field in ("itemId", "itemName", "ruleName", "reason"):
+                        value_field = entry.get(field)
+                        if isinstance(value_field, (str, int, float)):
+                            reminder[field] = (
+                                str(value_field)[:500]
+                                if isinstance(value_field, str)
+                                else value_field
+                            )
+                    if reminder:
+                        sanitized.append(reminder)
+                safe_details[key] = sanitized
         elif isinstance(detail, (str, int, float, bool)) or detail is None:
             safe_details[key] = detail
     return safe_details
