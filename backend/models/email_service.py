@@ -2,20 +2,21 @@ import html
 import logging
 import os
 import re
+import smtplib
+import socket
+import ssl
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from email.errors import HeaderParseError
 from email.headerregistry import Address
-
-import requests
+from email.message import EmailMessage
 
 
 logger = logging.getLogger(__name__)
-BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
-BREVO_DEFAULT_TIMEOUT_SECONDS = 20
-BREVO_MAX_TIMEOUT_SECONDS = 300
+DEFAULT_SMTP_TIMEOUT_SECONDS = 20
+MAX_SMTP_TIMEOUT_SECONDS = 300
 DEFAULT_EMAIL_FROM_NAME = "Reminder Management System"
-SUPPORTED_COMPANY_IDS = frozenset({1, 2, 3})
+SUPPORTED_COMPANY_IDS = frozenset({1, 2})
 EMAIL_TEMPLATE_PLACEHOLDER = re.compile(
     r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}"
     r"|\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}"
@@ -30,10 +31,15 @@ class EmailConfigurationError(Exception):
 class EmailConfiguration:
     enabled: bool
     company_id: int
-    api_key: str = field(repr=False)
+    smtp_host: str
+    smtp_port: int
+    smtp_security: str
+    smtp_username: str = field(repr=False)
+    smtp_password: str = field(repr=False)
     sender_email: str
     sender_name: str
-    timeout: int = BREVO_DEFAULT_TIMEOUT_SECONDS
+    smtp_config_prefix: str
+    timeout: int = DEFAULT_SMTP_TIMEOUT_SECONDS
 
 
 def _parse_boolean(name, default):
@@ -65,20 +71,31 @@ def _validate_company_id(company_id):
 
 def get_email_configuration(company_id):
     _validate_company_id(company_id)
-    timeout_value = os.getenv("BREVO_API_TIMEOUT", "").strip()
+    prefix = f"COMPANY_{company_id}"
+    timeout_value = os.getenv("SMTP_TIMEOUT", "").strip()
     if not timeout_value:
-        timeout_value = str(BREVO_DEFAULT_TIMEOUT_SECONDS)
+        timeout_value = str(DEFAULT_SMTP_TIMEOUT_SECONDS)
     try:
         timeout = int(timeout_value)
     except ValueError as error:
         raise EmailConfigurationError(
-            "BREVO_API_TIMEOUT must be an integer."
+            "SMTP_TIMEOUT must be an integer."
         ) from error
-    if not 1 <= timeout <= BREVO_MAX_TIMEOUT_SECONDS:
+    if not 1 <= timeout <= MAX_SMTP_TIMEOUT_SECONDS:
         raise EmailConfigurationError(
-            "BREVO_API_TIMEOUT must be between 1 and "
-            f"{BREVO_MAX_TIMEOUT_SECONDS} seconds."
+            "SMTP_TIMEOUT must be between 1 and "
+            f"{MAX_SMTP_TIMEOUT_SECONDS} seconds."
         )
+
+    port_value = os.getenv(f"{prefix}_SMTP_PORT", "").strip()
+    port = 0
+    if port_value:
+        try:
+            port = int(port_value)
+        except ValueError as error:
+            raise EmailConfigurationError(
+                f"{prefix}_SMTP_PORT must be a valid TCP port number."
+            ) from error
 
     sender_name = os.getenv(
         "EMAIL_FROM_NAME",
@@ -87,9 +104,14 @@ def get_email_configuration(company_id):
     return EmailConfiguration(
         enabled=is_email_delivery_enabled(),
         company_id=company_id,
-        api_key=os.getenv("BREVO_API_KEY", "").strip(),
-        sender_email=os.getenv("EMAIL_FROM_ADDRESS", "").strip(),
+        smtp_host=os.getenv(f"{prefix}_SMTP_HOST", "").strip(),
+        smtp_port=port,
+        smtp_security=os.getenv(f"{prefix}_SMTP_SECURITY", "").strip().lower(),
+        smtp_username=os.getenv(f"{prefix}_SMTP_USERNAME", "").strip(),
+        smtp_password=os.getenv(f"{prefix}_SMTP_PASSWORD", "").strip(),
+        sender_email=os.getenv(f"{prefix}_EMAIL_FROM_ADDRESS", "").strip(),
         sender_name=sender_name or DEFAULT_EMAIL_FROM_NAME,
+        smtp_config_prefix=prefix,
         timeout=timeout,
     )
 
@@ -99,7 +121,11 @@ def get_email_status(company_id):
     return {
         "company_id": config.company_id,
         "enabled": config.enabled,
-        "api_key_configured": bool(config.api_key),
+        "smtp_host_configured": bool(config.smtp_host),
+        "smtp_port_configured": bool(config.smtp_port),
+        "smtp_security_configured": bool(config.smtp_security),
+        "smtp_username_configured": bool(config.smtp_username),
+        "smtp_password_configured": bool(config.smtp_password),
         "sender_email_configured": bool(config.sender_email),
         "sender_name_configured": bool(config.sender_name),
     }
@@ -131,13 +157,18 @@ def is_valid_email_address(value):
 
 
 def _validate_delivery_configuration(config):
+    prefix = config.smtp_config_prefix
     required_settings = {
-        "BREVO_API_KEY": config.api_key,
-        "EMAIL_FROM_ADDRESS": config.sender_email,
+        f"{prefix}_SMTP_HOST": config.smtp_host,
+        f"{prefix}_SMTP_PORT": config.smtp_port,
+        f"{prefix}_SMTP_SECURITY": config.smtp_security,
+        f"{prefix}_SMTP_USERNAME": config.smtp_username,
+        f"{prefix}_SMTP_PASSWORD": config.smtp_password,
+        f"{prefix}_EMAIL_FROM_ADDRESS": config.sender_email,
     }
     missing = []
     for name, value in required_settings.items():
-        if value is None or (
+        if value is None or value == 0 or (
             isinstance(value, str) and not value.strip()
         ):
             missing.append(name)
@@ -145,21 +176,35 @@ def _validate_delivery_configuration(config):
         raise EmailConfigurationError(
             "Missing required email setting(s): " + ", ".join(missing) + "."
         )
-    if not config.api_key.isascii() or any(
-        ord(character) < 33 or ord(character) == 127
-        for character in config.api_key
-    ):
+    if not 1 <= config.smtp_port <= 65535:
         raise EmailConfigurationError(
-            "BREVO_API_KEY must contain printable non-whitespace ASCII characters."
+            f"{prefix}_SMTP_PORT must be between 1 and 65535."
+        )
+    normalized_security = config.smtp_security.strip().lower()
+    if normalized_security not in {"starttls", "ssl", "tls"}:
+        raise EmailConfigurationError(
+            f"{prefix}_SMTP_SECURITY must be 'STARTTLS' or 'SSL/TLS'."
+        )
+    if "\r" in config.smtp_host or "\n" in config.smtp_host:
+        raise EmailConfigurationError(
+            f"{prefix}_SMTP_HOST must be a single-line value."
+        )
+    if "\r" in config.smtp_username or "\n" in config.smtp_username:
+        raise EmailConfigurationError(
+            f"{prefix}_SMTP_USERNAME must be a single-line value."
+        )
+    if "\r" in config.smtp_password or "\n" in config.smtp_password:
+        raise EmailConfigurationError(
+            f"{prefix}_SMTP_PASSWORD must be a single-line value."
         )
     if not _validate_email_address(config.sender_email):
         raise EmailConfigurationError(
-            "EMAIL_FROM_ADDRESS must be a valid email address."
+            f"{prefix}_EMAIL_FROM_ADDRESS must be a valid email address."
         )
-    if not 1 <= config.timeout <= BREVO_MAX_TIMEOUT_SECONDS:
+    if not 1 <= config.timeout <= MAX_SMTP_TIMEOUT_SECONDS:
         raise EmailConfigurationError(
-            "BREVO_API_TIMEOUT must be between 1 and "
-            f"{BREVO_MAX_TIMEOUT_SECONDS} seconds."
+            "SMTP_TIMEOUT must be between 1 and "
+            f"{MAX_SMTP_TIMEOUT_SECONDS} seconds."
         )
     if "\r" in config.sender_name or "\n" in config.sender_name:
         raise EmailConfigurationError(
@@ -193,6 +238,7 @@ def _with_recipient_outcomes(
 
 def _is_retryable_failure_code(code):
     return code in {
+        "network_error",
         "timeout",
         "rate_limited",
         "provider_unavailable",
@@ -345,56 +391,7 @@ def _validate_message_fields(subject, text_body, html_body):
         raise ValueError("html_body must be a string or None.")
 
 
-def _brevo_failure_for_status(status_code):
-    if status_code == 400:
-        return "provider_bad_request", "Brevo rejected the email request."
-    if status_code in {401, 403}:
-        return (
-            "provider_authentication_failed",
-            "Brevo API authentication or permission failed.",
-        )
-    if status_code == 408:
-        return "timeout", "Brevo API request timed out."
-    if status_code == 429:
-        return "rate_limited", "Brevo rate limit exceeded."
-    if 500 <= status_code < 600:
-        return (
-            "provider_unavailable",
-            "Brevo email service is temporarily unavailable.",
-        )
-    if 200 <= status_code < 300:
-        return (
-            "delivery_outcome_unavailable",
-            "Brevo returned an unexpected success response.",
-        )
-    return "provider_error", "Brevo email API rejected the request."
-
-
-def _provider_message_id(response):
-    try:
-        body = response.json()
-    except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    message_id = body.get("messageId")
-    return (
-        message_id
-        if isinstance(message_id, str) and message_id.strip()
-        else None
-    )
-
-
-def _brevo_failure_for_request_exception(error):
-    if isinstance(error, requests.ConnectTimeout):
-        return "timeout", "Unable to connect to the Brevo email API in time."
-    return (
-        "delivery_outcome_unavailable",
-        "Brevo acceptance could not be confirmed; manual review is required.",
-    )
-
-
-def _select_brevo_failure(failures):
+def _select_smtp_failure(failures):
     for failure in failures:
         if failure[0] == "delivery_outcome_unavailable":
             return failure
@@ -409,12 +406,93 @@ def _select_brevo_failure(failures):
     )
 
 
+def _smtp_exception_failure(error):
+    if isinstance(error, smtplib.SMTPAuthenticationError):
+        return "provider_authentication_failed", (
+            "SMTP authentication failed."
+        )
+    if isinstance(error, socket.timeout):
+        return "timeout", "The SMTP server timed out."
+    if isinstance(error, (TimeoutError, ConnectionRefusedError)):
+        return "network_error", "Unable to connect to the SMTP server."
+    if isinstance(error, smtplib.SMTPServerDisconnected):
+        return "network_error", "The SMTP server connection was lost."
+    if isinstance(error, ssl.SSLError):
+        return "provider_unavailable", "The SMTP TLS connection failed."
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        refused_statuses = [
+            code
+            for code, _message in getattr(error, "recipients", {}).values()
+        ]
+        if refused_statuses and all(
+            code in {450, 451, 421} for code in refused_statuses
+        ):
+            return "provider_unavailable", "The SMTP server temporarily rejected the recipient."
+        return "recipient_rejected", "The SMTP server rejected one or more recipients."
+    if isinstance(error, smtplib.SMTPSenderRefused):
+        return "provider_error", "The SMTP server rejected the sender."
+    if isinstance(error, smtplib.SMTPResponseException):
+        status_code = getattr(error, "smtp_code", None)
+        if status_code is not None and 400 <= status_code < 500:
+            if status_code == 421:
+                return "provider_unavailable", "The SMTP server is temporarily unavailable."
+            if status_code in {450, 451}:
+                return "provider_unavailable", "The SMTP server temporarily rejected the message."
+            return "recipient_rejected", "The SMTP server rejected the message."
+        if status_code is not None and 500 <= status_code < 600:
+            return "provider_error", "The SMTP server rejected the message."
+        return "provider_error", "The SMTP server rejected the message."
+    if isinstance(error, smtplib.SMTPException):
+        return "provider_unavailable", "The SMTP server is temporarily unavailable."
+    if isinstance(error, (socket.gaierror, OSError)):
+        return "network_error", "Unable to connect to the SMTP server."
+    return "provider_error", "The SMTP server returned an error."
+
+
+def _open_smtp_connection(config):
+    context = ssl.create_default_context()
+    security = config.smtp_security.lower()
+
+    if security in {"ssl", "tls"}:
+        server = smtplib.SMTP_SSL(
+            config.smtp_host,
+            config.smtp_port,
+            timeout=config.timeout,
+            context=context,
+        )
+    else:
+        server = smtplib.SMTP(
+            config.smtp_host,
+            config.smtp_port,
+            timeout=config.timeout,
+        )
+        server.ehlo()
+        if not server.has_extn("starttls"):
+            raise smtplib.SMTPException("SMTP server does not support STARTTLS.")
+        server.starttls(context=context)
+        server.ehlo()
+
+    server.login(config.smtp_username, config.smtp_password)
+    return server
+
+
+def _build_mime_message(config, subject, text_body, html_body):
+    message = EmailMessage()
+    message["From"] = str(
+        Address(display_name=config.sender_name, addr_spec=config.sender_email)
+    )
+    message["Subject"] = subject
+    message.set_content(text_body)
+    if html_body is not None:
+        message.add_alternative(html_body, subtype="html")
+    return message
+
+
 def send_email_message(recipient, subject, text_body, html_body=None):
     destinations = []
     delivered_addresses = []
     failed_addresses = []
     retryable_failed_addresses = []
-    provider_message_ids = []
     try:
         if not is_email_delivery_enabled():
             logger.info("Blocked email because EMAIL_ENABLED is false.")
@@ -477,57 +555,73 @@ def send_email_message(recipient, subject, text_body, html_body=None):
             )
 
         _validate_message_fields(subject, text_body, html_body)
+        mime_template = _build_mime_message(
+            config,
+            subject,
+            text_body,
+            html_body,
+        )
         failed_addresses = []
         failures = []
-        for destination in destinations:
-            payload = {
-                "sender": {
-                    "name": config.sender_name,
-                    "email": config.sender_email,
-                },
-                "to": [{"email": destination}],
-                "subject": subject,
-                "textContent": text_body,
-            }
-            if html_body is not None:
-                payload["htmlContent"] = html_body
+        server = None
+        try:
+            server = _open_smtp_connection(config)
+            for destination in destinations:
+                message = EmailMessage()
+                message["From"] = mime_template["From"]
+                message["To"] = destination
+                message["Subject"] = subject
+                message.set_content(text_body)
+                if html_body is not None:
+                    message.add_alternative(html_body, subtype="html")
 
-            try:
-                response = requests.post(
-                    BREVO_API_URL,
-                    headers={
-                        "api-key": config.api_key,
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                    },
-                    json=payload,
-                    timeout=config.timeout,
-                    allow_redirects=False,
-                )
-            except requests.RequestException as error:
-                failure = _brevo_failure_for_request_exception(error)
-                failures.append(failure)
+                try:
+                    refused = server.sendmail(
+                        config.sender_email,
+                        [destination],
+                        message.as_string(),
+                    )
+                    if refused:
+                        failure = (
+                            "recipient_rejected",
+                            "The SMTP server rejected the recipient.",
+                        )
+                        failures.append(failure)
+                        failed_addresses.append(destination)
+                    else:
+                        delivered_addresses.append(destination)
+                except Exception as error:
+                    failure = _smtp_exception_failure(error)
+                    failures.append(failure)
+                    failed_addresses.append(destination)
+                    if _is_retryable_failure_code(failure[0]):
+                        retryable_failed_addresses.append(destination)
+                    if isinstance(error, smtplib.SMTPServerDisconnected):
+                        try:
+                            server = _open_smtp_connection(config)
+                        except Exception:
+                            server = None
+                            break
+        except Exception as error:
+            failure = _smtp_exception_failure(error)
+            failures.extend([failure] * len(destinations))
+            for destination in destinations:
                 failed_addresses.append(destination)
                 if _is_retryable_failure_code(failure[0]):
                     retryable_failed_addresses.append(destination)
-                continue
-
-            if response.status_code in {201, 202}:
-                delivered_addresses.append(destination)
-                message_id = _provider_message_id(response)
-                if message_id:
-                    provider_message_ids.append(message_id)
-                continue
-
-            failure = _brevo_failure_for_status(response.status_code)
-            failures.append(failure)
-            failed_addresses.append(destination)
-            if _is_retryable_failure_code(failure[0]):
-                retryable_failed_addresses.append(destination)
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:
+                    try:
+                        server.close()
+                    except Exception:
+                        pass
 
         if failures:
-            code, detail = _select_brevo_failure(failures)
-            logger.warning("Brevo API delivery failed (%s).", code)
+            code, detail = _select_smtp_failure(failures)
+            logger.warning("SMTP delivery failed (%s).", code)
             return _with_recipient_outcomes(
                 _failure(code, detail),
                 delivered_addresses,
@@ -538,11 +632,7 @@ def send_email_message(recipient, subject, text_body, html_body=None):
             {
                 "success": True,
                 "error": None,
-                "provider_message_id": (
-                    provider_message_ids[0]
-                    if len(provider_message_ids) == 1
-                    else None
-                ),
+                "provider_message_id": None,
                 "channel": "email",
             },
             delivered_addresses,
@@ -562,12 +652,12 @@ def send_email_message(recipient, subject, text_body, html_body=None):
             delivered_addresses,
             failed_addresses,
         )
-    except requests.RequestException:
-        logger.warning("Brevo email API request failed.")
+    except OSError:
+        logger.warning("SMTP connection failed.")
         return _with_recipient_outcomes(
             _failure(
                 "delivery_outcome_unavailable",
-                "Brevo acceptance could not be confirmed; manual review is required.",
+                "SMTP acceptance could not be confirmed; manual review is required.",
             ),
             delivered_addresses,
             failed_addresses,

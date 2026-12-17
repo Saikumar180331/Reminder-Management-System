@@ -45,7 +45,7 @@ SLACK_PENDING_OUTCOME_UNKNOWN = (
 EMAIL_MAX_ATTEMPTS = 4
 EMAIL_RETRY_DELAY = timedelta(minutes=5)
 EMAIL_COMPANY_CONFIGURATION_UNAVAILABLE = (
-    "Brevo email configuration is missing or invalid for this company."
+    "SMTP email configuration is missing or invalid for this company."
 )
 EMAIL_PENDING_STALE_AFTER = timedelta(minutes=2)
 EMAIL_DELIVERY_OUTCOME_UNAVAILABLE = (
@@ -3192,15 +3192,16 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
 def _email_error_details(error):
     code = str((error or {}).get("code") or "email_delivery_failed")
     details = {
-        "network_error": "Unable to reach the Brevo email API.",
-        "timeout": "The Brevo email API request timed out.",
-        "rate_limited": "The Brevo rate limit was exceeded.",
-        "provider_unavailable": "Brevo is temporarily unavailable.",
-        "provider_bad_request": "Brevo rejected the email request.",
-        "provider_authentication_failed": "Brevo API authentication failed.",
-        "provider_error": "Brevo rejected the email request.",
+        "network_error": "Unable to reach the SMTP server.",
+        "timeout": "The SMTP server request timed out.",
+        "rate_limited": "The SMTP server rate limit was exceeded.",
+        "provider_unavailable": "The SMTP server is temporarily unavailable.",
+        "provider_bad_request": "The SMTP server rejected the email request.",
+        "provider_authentication_failed": "SMTP authentication failed.",
+        "provider_error": "The SMTP server rejected the email request.",
+        "recipient_rejected": "The SMTP server rejected a recipient.",
         "delivery_outcome_unavailable": (
-            "Brevo acceptance could not be confirmed; manual review is required."
+            "SMTP acceptance could not be confirmed; manual review is required."
         ),
         "configuration_error": "Email delivery configuration is invalid.",
         "recipient_email_missing": "A selected recipient email address is missing.",
