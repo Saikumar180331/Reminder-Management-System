@@ -7,9 +7,6 @@ import {
   getItemsForCompany
 } from "../../../services/recipientApiService";
 import {
-  isValidEmailAddress
-} from "../../../services/companyEmailDraftService";
-import {
   getActiveCompanyEmailSelection,
   getAvailableOrSavedCompanyEmailSelection,
   resetCompanyEmailSelection,
@@ -451,8 +448,13 @@ function RecipientForm({
       nextErrors.companyEmailIds =
         "Refresh company email addresses before saving this selection.";
     }
-    if (form.email.trim() && !isValidEmailAddress(form.email)) {
-      nextErrors.email = "Enter a valid email address.";
+    if (
+      form.channels.email
+      && !emailAddressesLoading
+      && selectedCompanyEmailIds.length === 0
+    ) {
+      nextErrors.companyEmailIds =
+        "Select at least one company email address for the Email channel.";
     }
     if (!Object.values(form.channels).some(Boolean)) {
       nextErrors.channels = "Enable at least one notification channel.";
@@ -473,7 +475,6 @@ function RecipientForm({
     onSubmit({
       ...form,
       recipientName: form.recipientName.trim(),
-      email: form.email.trim().toLowerCase(),
       mobileNumber: form.mobileNumber.trim(),
       slackUserId: form.slackUserId.trim(),
       slackChannel: form.slackChannel.trim(),
@@ -698,17 +699,12 @@ function RecipientForm({
           <div className="recipient-field">
             <label htmlFor="configurationEmail">Email Address</label>
             <div className="recipient-email-address-control">
-              <input
-                autoComplete="email"
-                id="configurationEmail"
-                name="email"
-                placeholder="recipient@gmail.com"
-                type="email"
-                value={form.email}
-                onChange={handleChange}
-              />
               {selectedEmailAddresses.length > 0 && (
-                <ul className="recipient-selected-email-list" aria-label="Selected receiving email addresses">
+                <ul
+                  className="recipient-selected-email-list"
+                  id="configurationEmail"
+                  aria-label="Selected receiving email addresses"
+                >
                   {selectedEmailAddresses.map(address => (
                     <li key={address.id}>
                       <span>{address.emailAddress}</span>
@@ -717,19 +713,16 @@ function RecipientForm({
                           Inactive
                         </span>
                       )}
-                      <button
-                        aria-label={`Remove ${address.emailAddress}`}
-                        type="button"
-                        onClick={() => updateEmailSelection(address.id, false)}
-                      >
-                        <X size={14} />
-                      </button>
                     </li>
                   ))}
                 </ul>
               )}
+              {selectedEmailAddresses.length === 0 && (
+                <p className="recipient-email-address-empty">
+                  No receiving email addresses selected.
+                </p>
+              )}
             </div>
-            {errors.email && <small className="recipient-field-error">{errors.email}</small>}
           </div>
           <div
             className="recipient-field recipient-email-dropdown-field"
@@ -812,15 +805,19 @@ function RecipientForm({
           </p>
         )}
         <small className="recipient-email-draft-hint">
-          Selected addresses are saved with this recipient for future email integration.
-          They do not trigger email delivery.
+          Add email addresses to the company first, then select them here.
         </small>
       </section>
 
       <ChannelPreferences
         channels={form.channels}
         onChange={handleChannelChange}
-        values={form}
+        values={{
+          ...form,
+          selectedCompanyEmails: selectedEmailAddresses
+            .filter(address => address.isActive)
+            .map(address => address.emailAddress)
+        }}
       />
       {errors.channels && <p className="recipient-field-error">{errors.channels}</p>}
 

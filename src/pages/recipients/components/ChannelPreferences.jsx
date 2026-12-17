@@ -13,6 +13,7 @@ function ChannelPreferences({ channels, values, onChange }) {
         <ChannelStatus
           channel="email"
           email={values.email}
+          selectedCompanyEmails={values.selectedCompanyEmails}
           enabled={channels.email}
           onToggle={enabled => onChange("email", enabled)}
         />

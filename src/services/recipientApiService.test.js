@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "vite";
 
-test("recipient updates send the recipient email independently of employee email", async () => {
+test("recipient updates send company email associations without legacy recipient email", async () => {
   const originalFetch = globalThis.fetch;
   const originalWindow = globalThis.window;
   const requests = [];
@@ -105,7 +105,10 @@ test("recipient updates send the recipient email independently of employee email
       request => request.method === "PUT"
     );
     assert.ok(updateRequest.url.endsWith("/api/recipients/5"));
-    assert.equal(updateRequest.body.email, "new@example.com");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(updateRequest.body, "email"),
+      false
+    );
     assert.deepEqual(updateRequest.body.company_email_ids, ["51", "52"]);
     assert.equal(updateRequest.body.email_enabled, true);
     assert.equal(updateRequest.body.employee_id, null);
@@ -121,7 +124,10 @@ test("recipient updates send the recipient email independently of employee email
       slackChannel: "#alerts",
       status: "Active"
     });
-    assert.equal(requests.at(-1).body.email, null);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(requests.at(-1).body, "email"),
+      false
+    );
     assert.equal(requests.at(-1).body.email_enabled, false);
 
     await updateRecipient("5", {

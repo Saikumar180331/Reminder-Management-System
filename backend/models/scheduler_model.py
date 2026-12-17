@@ -4134,6 +4134,11 @@ def run_email_scheduler(
                 "duplicate_skips": duplicate_skips,
                 "application_email_enabled": application_email_enabled,
                 "catch_up_window_minutes": email_catch_up_window_minutes,
+                "skipped_reasons": [
+                    reminder["reason"]
+                    for reminder in skipped_reminders
+                ],
+                "skipped_reminders": skipped_reminders,
             },
         )
         connection.commit()

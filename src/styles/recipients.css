@@ -649,6 +649,12 @@
   min-width: 0;
 }
 
+.recipient-email-address-empty {
+  color: #64748b;
+  font-size: 12px;
+  margin: 6px 0;
+}
+
 .recipient-email-address-control {
   align-items: center;
   background: #f8fafc;

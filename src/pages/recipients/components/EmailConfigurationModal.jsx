@@ -258,8 +258,8 @@ function EmailConfigurationModal({
         </header>
 
         <p className="recipient-email-draft-note">
-          Company email addresses are saved on the server for recipient selection.
-          They are not used for email delivery.
+          Add email addresses to this company, then select them for a recipient.
+          Only selected addresses can receive reminder emails.
         </p>
 
         {companiesLoading && (

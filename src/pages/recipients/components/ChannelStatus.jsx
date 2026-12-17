@@ -28,6 +28,7 @@ function ChannelStatus({
   channel,
   enabled,
   email,
+  selectedCompanyEmails,
   mobileNumber,
   slackUserId,
   slackChannel,
@@ -36,15 +37,21 @@ function ChannelStatus({
   const info = CHANNEL_INFO[channel];
   const Icon = info.icon;
   const primaryValue = {
-    email,
+    email: Array.isArray(selectedCompanyEmails) && selectedCompanyEmails.length
+      ? selectedCompanyEmails.join(", ")
+      : "",
     sms: mobileNumber,
     slack: slackUserId
   }[channel];
   const secondaryValue = channel === "slack" ? slackChannel : "";
   const configurationStatus = enabled
-    ? primaryValue
-      ? "Configuration Required"
-      : "Not Configured"
+    ? channel === "email"
+      ? Array.isArray(selectedCompanyEmails) && selectedCompanyEmails.length
+        ? "Configured"
+        : "Not Configured"
+      : primaryValue
+        ? "Configuration Required"
+        : "Not Configured"
     : "Disabled";
   const connectionStatus = enabled
     ? channel === "sms"

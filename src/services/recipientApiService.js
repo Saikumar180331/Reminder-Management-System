@@ -76,12 +76,6 @@ function toRecipientPayload(values) {
     status: String(values.status || "Active").toLowerCase()
   };
 
-  if (Object.prototype.hasOwnProperty.call(values, "email")) {
-    payload.email = typeof values.email === "string"
-      ? values.email.trim() || null
-      : null;
-  }
-
   if (Object.prototype.hasOwnProperty.call(values, "companyEmailIds")) {
     payload.company_email_ids = Array.isArray(values.companyEmailIds)
       ? [...new Set(values.companyEmailIds.map(String))]

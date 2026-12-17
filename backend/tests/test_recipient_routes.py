@@ -220,6 +220,7 @@ class RecipientRouteTests(unittest.TestCase):
                     "item_record_id": 10,
                     "email_enabled": True,
                     "email": "  person@example.com  ",
+                    "company_email_ids": ["51"],
                 },
                 headers={"X-CSRFToken": token},
             )
@@ -229,9 +230,13 @@ class RecipientRouteTests(unittest.TestCase):
             create.call_args.args[3]["email"],
             "person@example.com",
         )
+        self.assertEqual(
+            create.call_args.args[3]["company_email_ids"],
+            ["51"],
+        )
         self.assertTrue(create.call_args.args[3]["email_enabled"])
 
-    def test_create_requires_valid_email_when_email_channel_is_enabled(self):
+    def test_create_requires_selected_company_email_when_email_channel_is_enabled(self):
         self.authenticate()
         token = self.csrf_token()
 
@@ -247,8 +252,35 @@ class RecipientRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("email is required", response.get_json()["message"])
+        self.assertIn("company email address", response.get_json()["message"])
         create.assert_not_called()
+
+    def test_create_accepts_selected_company_emails_when_email_channel_is_enabled(self):
+        self.authenticate()
+        token = self.csrf_token()
+
+        with patch.object(recipient_routes, "create_recipient") as create:
+            create.return_value = {
+                "id": "1",
+                "email_enabled": True,
+                "company_email_ids": ["51", "52"],
+            }
+            response = self.client.post(
+                "/api/recipients",
+                json={
+                    "company_id": 2,
+                    "item_record_id": 10,
+                    "email_enabled": True,
+                    "company_email_ids": ["51", "52"],
+                },
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            create.call_args.args[3]["company_email_ids"],
+            ["51", "52"],
+        )
 
     def test_create_rejects_malformed_email(self):
         self.authenticate()
@@ -400,7 +432,7 @@ class RecipientRouteTests(unittest.TestCase):
             admin_id=1,
         )
 
-    def test_update_validates_email_against_existing_channel_state(self):
+    def test_update_validates_company_email_against_existing_channel_state(self):
         self.authenticate()
         token = self.csrf_token()
 
@@ -408,7 +440,12 @@ class RecipientRouteTests(unittest.TestCase):
             patch.object(
                 recipient_routes,
                 "get_recipient_by_id",
-                return_value={"id": "1", "email_enabled": False, "email": None},
+                return_value={
+                    "id": "1",
+                    "email_enabled": False,
+                    "email": None,
+                    "company_email_ids": [],
+                },
             ),
             patch.object(recipient_routes, "update_recipient") as update,
         ):
@@ -419,10 +456,10 @@ class RecipientRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("email is required", response.get_json()["message"])
+        self.assertIn("company email address", response.get_json()["message"])
         update.assert_not_called()
 
-    def test_update_accepts_email_while_enabling_email_channel(self):
+    def test_update_rejects_empty_company_emails_while_email_is_enabled(self):
         self.authenticate()
         token = self.csrf_token()
 
@@ -430,7 +467,42 @@ class RecipientRouteTests(unittest.TestCase):
             patch.object(
                 recipient_routes,
                 "get_recipient_by_id",
-                return_value={"id": "1", "email_enabled": False, "email": None},
+                return_value={
+                    "id": "1",
+                    "email_enabled": True,
+                    "email": None,
+                    "company_email_ids": ["51"],
+                },
+            ),
+            patch.object(recipient_routes, "update_recipient") as update,
+        ):
+            response = self.client.put(
+                "/api/recipients/1",
+                json={
+                    "email_enabled": True,
+                    "company_email_ids": [],
+                },
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("company email address", response.get_json()["message"])
+        update.assert_not_called()
+
+    def test_update_accepts_company_email_while_enabling_email_channel(self):
+        self.authenticate()
+        token = self.csrf_token()
+
+        with (
+            patch.object(
+                recipient_routes,
+                "get_recipient_by_id",
+                return_value={
+                    "id": "1",
+                    "email_enabled": False,
+                    "email": None,
+                    "company_email_ids": ["51"],
+                },
             ),
             patch.object(
                 recipient_routes,
@@ -445,8 +517,8 @@ class RecipientRouteTests(unittest.TestCase):
             response = self.client.put(
                 "/api/recipients/1",
                 json={
-                    "email": " new@example.com ",
                     "email_enabled": True,
+                    "company_email_ids": ["51"],
                 },
                 headers={"X-CSRFToken": token},
             )
@@ -454,7 +526,7 @@ class RecipientRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         update.assert_called_once_with(
             1,
-            {"email": "new@example.com", "email_enabled": True},
+            {"email_enabled": True, "company_email_ids": ["51"]},
             admin_id=1,
         )
 
@@ -496,6 +568,7 @@ class RecipientRouteTests(unittest.TestCase):
                     "id": "1",
                     "email_enabled": True,
                     "email": "old@example.com",
+                    "company_email_ids": ["51"],
                 },
             ),
             patch.object(

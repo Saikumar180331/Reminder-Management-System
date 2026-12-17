@@ -136,9 +136,21 @@ def _parse_text_fields(payload, fields):
     return parsed
 
 
-def _validate_email_channel(email_enabled, email):
-    if email_enabled and not email:
-        raise ValueError("email is required when the email channel is enabled.")
+def _validate_email_channel(
+    email_enabled,
+    company_email_ids=None,
+    existing_company_email_ids=None,
+):
+    effective_ids = (
+        company_email_ids
+        if company_email_ids is not None
+        else existing_company_email_ids
+    )
+    if email_enabled and not effective_ids:
+        raise ValueError(
+            "At least one company email address is required when "
+            "the email channel is enabled."
+        )
 
 
 def _parse_status(payload, fields):
@@ -168,10 +180,6 @@ def _validate_create_payload(payload):
     values.update(_parse_boolean_fields(payload, fields))
     values.update(_parse_text_fields(payload, fields))
     values.update(_parse_status(payload, fields))
-    _validate_email_channel(
-        values.get("email_enabled", True),
-        values.get("email"),
-    )
     values["company_id"] = _parse_id(payload["company_id"], "company_id")
     values["item_record_id"] = _parse_id(
         payload["item_record_id"],
@@ -181,6 +189,10 @@ def _validate_create_payload(payload):
         values[COMPANY_EMAIL_IDS_FIELD] = _parse_company_email_ids(
             payload[COMPANY_EMAIL_IDS_FIELD]
         )
+    _validate_email_channel(
+        values.get("email_enabled", True),
+        values.get(COMPANY_EMAIL_IDS_FIELD),
+    )
     employee_id = _parse_id(
         payload.get("employee_id"),
         "employee_id",
@@ -358,7 +370,10 @@ def get_recipient(recipient_id):
 def edit_recipient(recipient_id):
     try:
         fields = _validate_update_payload(request.get_json(silent=True))
-        if {"email", "email_enabled"} & fields.keys():
+        if (
+            {"email", "email_enabled", COMPANY_EMAIL_IDS_FIELD}
+            & fields.keys()
+        ):
             existing_recipient = get_recipient_by_id(recipient_id)
             if existing_recipient is None:
                 return jsonify({
@@ -367,7 +382,11 @@ def edit_recipient(recipient_id):
                 }), 404
             _validate_email_channel(
                 fields.get("email_enabled", existing_recipient["email_enabled"]),
-                fields.get("email", existing_recipient.get("email")),
+                fields.get(
+                    COMPANY_EMAIL_IDS_FIELD,
+                    existing_recipient.get("company_email_ids"),
+                ),
+                existing_recipient.get("company_email_ids"),
             )
         recipient = update_recipient(
             recipient_id,
