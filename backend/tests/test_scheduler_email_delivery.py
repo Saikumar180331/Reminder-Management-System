@@ -677,7 +677,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "success": False,
                 "error": {
                     "code": "provider_unavailable",
-                    "detail": "Temporary SMTP failure.",
+                    "detail": "Temporary Brevo failure.",
                 },
                 "provider_message_id": None,
                 "channel": "email",
@@ -731,7 +731,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "text_body": "Original body",
                 "pending_email_addresses": ["accounts@example.com"],
                 "company_id": 3,
-                "smtp_config_prefix": "COMPANY_1",
             }),
             "attempted_at": datetime(2026, 12, 1, 8, 50),
             "current_cycle_id": "cycle-1",
@@ -883,7 +882,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(existing["status"], "failed")
         send.assert_not_called()
 
-    def test_all_active_pending_addresses_are_passed_to_smtp(self):
+    def test_all_active_pending_addresses_are_passed_to_email_service(self):
         result, _cursor, _connection, send, _existing = self.run_email_retry(
             [
                 "recipient@example.com",
@@ -1073,7 +1072,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         get_connection.assert_not_called()
         send.assert_not_called()
 
-    def test_incomplete_company_smtp_configuration_skips_without_sending(self):
+    def test_incomplete_brevo_configuration_skips_without_sending(self):
         cursor = EmailFakeCursor()
         connection = CommitRecordingConnection(cursor)
         with (
@@ -1107,7 +1106,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
         self.assertEqual(cursor.records_created[0]["status"], "skipped")
         self.assertIn(
-            "SMTP email configuration",
+            "Brevo email configuration",
             result["skippedReminders"][0]["reason"],
         )
         self.assertFalse(cursor.attempt_records)
@@ -1842,7 +1841,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.attempt_records[0]["status"], "failed")
         send.assert_called_once()
 
-    def test_smtp_rate_limit_and_server_errors_are_scheduled_for_retry(self):
+    def test_brevo_rate_limit_and_server_errors_are_scheduled_for_retry(self):
         for error_code in ("rate_limited", "provider_unavailable"):
             with self.subTest(error_code=error_code):
                 result, cursor, _connection, send = self.run_email_scheduler(
@@ -1865,9 +1864,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 self.assertEqual(
                     cursor.attempt_records[0]["error_message"],
                     (
-                        "The SMTP server rate limit was exceeded."
+                        "The Brevo API rate limit was exceeded."
                         if error_code == "rate_limited"
-                        else "The SMTP server is temporarily unavailable."
+                        else "The Brevo API is temporarily unavailable."
                     ),
                 )
                 send.assert_called_once()

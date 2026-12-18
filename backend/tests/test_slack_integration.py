@@ -659,6 +659,12 @@ class SchedulerDeliveryGateTests(unittest.TestCase):
                         "recipient_status": "active",
                         "recipient_email_enabled": 0,
                         "sms_enabled": 0,
+                        "created_at_timestamp": datetime(
+                            2026,
+                            11,
+                            1,
+                            tzinfo=ZoneInfo("UTC"),
+                        ).timestamp(),
                         "slack_recipient_id": 8,
                         "slack_recipient_status": "active",
                         "slack_recipient_enabled": 1,
@@ -674,6 +680,10 @@ class SchedulerDeliveryGateTests(unittest.TestCase):
                         "enabled": 1,
                         "body": "Certificate {item_name} expires {expiry_date}",
                     }]
+                elif "from reminder_log as rl" in sql and "where rl.item_record_id = %s" in sql:
+                    self.result = None
+                elif "from reminder_log as rl" in sql and "rl.item_record_id in (" in sql:
+                    self.result = []
                 elif "insert into scheduler_runs" in sql:
                     self.lastrowid = 4
                     self.result = None
