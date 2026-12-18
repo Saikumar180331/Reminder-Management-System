@@ -45,11 +45,18 @@ function mapNotifications(settings) {
 }
 
 function mapReminders(settings) {
+  const supportedRuleCodes = new Set([
+    "3_MONTHS",
+    "2_MONTHS",
+    "1_MONTH",
+    "DAILY",
+    "EXPIRY_DAY"
+  ]);
   return {
     enabled: settings.reminders_enabled,
     includeExpired: settings.include_expired,
     daysBefore: settings.default_reminder_days,
-    rules: settings.rules.map(rule => ({
+    rules: settings.rules.filter(rule => supportedRuleCodes.has(rule.rule_code)).map(rule => ({
       ruleCode: rule.rule_code,
       name: rule.name,
       intervalUnit: rule.interval_unit,
@@ -170,7 +177,16 @@ export async function saveReminderSettings(settings) {
 
 export async function getReminderRules() {
   const result = await request("/reminders");
-  return result.settings.rules.map(mapReminderRule);
+  const supportedRuleCodes = new Set([
+    "3_MONTHS",
+    "2_MONTHS",
+    "1_MONTH",
+    "DAILY",
+    "EXPIRY_DAY"
+  ]);
+  return result.settings.rules
+    .filter(rule => supportedRuleCodes.has(rule.rule_code))
+    .map(mapReminderRule);
 }
 
 export async function createReminderRule(rule) {

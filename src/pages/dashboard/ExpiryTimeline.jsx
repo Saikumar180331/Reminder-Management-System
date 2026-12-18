@@ -2,11 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Calendar,
-  CalendarDays,
   CheckCircle,
   Clock,
   Search,
-  Timer,
   X
 } from "lucide-react";
 import {
@@ -16,14 +14,10 @@ import {
 import "../../styles/expiry-timeline.css";
 
 const CATEGORY_ICONS = {
-  "six-months": CalendarDays,
-  "five-months": CalendarDays,
-  "four-months": CalendarDays,
   "three-months": Calendar,
   "two-months": Calendar,
   "one-month": Calendar,
-  "fourteen-days": Timer,
-  tomorrow: AlertTriangle,
+  daily: AlertTriangle,
   today: CheckCircle
 };
 

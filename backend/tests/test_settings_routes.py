@@ -166,7 +166,7 @@ class SettingsRouteTests(unittest.TestCase):
     def test_reminder_rules_and_default_days_round_trip(self):
         self.authenticate()
         rules = [
-            {"rule_code": "6_MONTHS", "enabled": True},
+            {"rule_code": "3_MONTHS", "enabled": True},
             {"rule_code": "EXPIRY_DAY", "enabled": False},
         ]
         with patch.object(
@@ -202,8 +202,8 @@ class SettingsRouteTests(unittest.TestCase):
             {"default_reminder_days": [True]},
             {
                 "rules": [
-                    {"rule_code": "6_MONTHS", "enabled": True},
-                    {"rule_code": "6_MONTHS", "enabled": False},
+                    {"rule_code": "3_MONTHS", "enabled": True},
+                    {"rule_code": "3_MONTHS", "enabled": False},
                 ]
             },
         )

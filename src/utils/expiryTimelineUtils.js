@@ -7,14 +7,10 @@ import {
 } from "./dateUtils.js";
 
 export const EXPIRY_TIMELINE_CATEGORIES = [
-  { id: "six-months", title: "Expiring in 6 Months", months: 6, color: "blue", priority: "Low" },
-  { id: "five-months", title: "Expiring in 5 Months", months: 5, color: "indigo", priority: "Low" },
-  { id: "four-months", title: "Expiring in 4 Months", months: 4, color: "violet", priority: "Low" },
   { id: "three-months", title: "Expiring in 3 Months", months: 3, color: "cyan", priority: "Medium" },
   { id: "two-months", title: "Expiring in 2 Months", months: 2, color: "amber", priority: "Medium" },
   { id: "one-month", title: "Expiring in 1 Month", months: 1, color: "orange", priority: "High" },
-  { id: "fourteen-days", title: "Expiring in 14 Days", days: 14, color: "rose", priority: "High" },
-  { id: "tomorrow", title: "Expiring Tomorrow (1 Day Before)", days: 1, color: "red", priority: "Critical" },
+  { id: "daily", title: "Daily Reminder", days: 1, color: "rose", priority: "High" },
   { id: "today", title: "Expiring Today (Expiry Date)", days: 0, color: "slate", priority: "Critical" }
 ];
 
@@ -160,33 +156,17 @@ function getTimelineCategory(expiryDateTime, today, todayTime) {
   if (expiryDate === today) {
     return "today";
   }
-  if (expiryDate === addCalendarDays(today, 1)) {
-    return "tomorrow";
-  }
-  if (expiryDateTime <= `${addCalendarDays(today, 14)}${todayTime}`) {
-    return "fourteen-days";
+  if (expiryDateTime <= `${addCalendarMonths(today, 1)}${todayTime}`) {
+    return "daily";
   }
 
-  for (let months = 1; months <= 6; months += 1) {
-    const lowerBoundary = months === 1
-      ? `${addCalendarDays(today, 14)}${todayTime}`
-      : `${addCalendarMonths(today, months - 1)}${todayTime}`;
-    const upperBoundary = `${addCalendarMonths(today, months)}${todayTime}`;
-
-    if (expiryDateTime > lowerBoundary && expiryDateTime <= upperBoundary) {
-      return [
-        null,
-        "one-month",
-        "two-months",
-        "three-months",
-        "four-months",
-        "five-months",
-        "six-months"
-      ][months];
-    }
+  if (expiryDateTime <= `${addCalendarMonths(today, 2)}${todayTime}`) {
+    return "one-month";
   }
-
-  return null;
+  if (expiryDateTime <= `${addCalendarMonths(today, 3)}${todayTime}`) {
+    return "two-months";
+  }
+  return "three-months";
 }
 
 function getUniqueItemId(item) {
@@ -324,8 +304,8 @@ export function getTimelineItemStatus(remainingDays, categoryId) {
   if (categoryId === "today") {
     return "Expiring Today";
   }
-  if (categoryId === "tomorrow") {
-    return "Expiring Tomorrow";
+  if (categoryId === "daily") {
+    return "Daily Reminder";
   }
   if (remainingDays <= 14) {
     return "Expiring Soon";

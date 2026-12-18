@@ -143,15 +143,11 @@ CREATE TABLE IF NOT EXISTS reminder_rules (
  INSERT IGNORE INTO reminder_rules
     (rule_code, name, interval_unit, interval_value, enabled)
 VALUES
-    ('6_MONTHS', '6 Months Before', 'months', 6, 1),
-    ('5_MONTHS', '5 Months Before', 'months', 5, 1),
-    ('4_MONTHS', '4 Months Before', 'months', 4, 1),
     ('3_MONTHS', '3 Months Before', 'months', 3, 1),
     ('2_MONTHS', '2 Months Before', 'months', 2, 1),
     ('1_MONTH', '1 Month Before', 'months', 1, 1),
-    ('14_DAYS', '14 Days Before', 'days', 14, 1),
-    ('1_DAY', '1 Day Before', 'days', 1, 1),
-    ('EXPIRY_DAY', 'Expiry Day', 'days', 0, 1);
+    ('DAILY', 'Daily Reminder', 'days', 1, 1),
+    ('EXPIRY_DAY', 'On Expiry Date', 'days', 0, 1);
 
 SELECT * FROM reminder_rules;
 
@@ -544,7 +540,8 @@ CREATE TABLE reminder_log (
         item_record_id,
         reminder_rule_id,
         channel,
-        (COALESCE(renewal_cycle_id, ''))
+        (COALESCE(renewal_cycle_id, '')),
+        scheduled_date
     ),
     INDEX idx_reminder_status_date (scheduled_date, status),
     INDEX idx_reminder_employee (employee_id, scheduled_date),

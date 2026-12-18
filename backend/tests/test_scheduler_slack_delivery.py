@@ -346,6 +346,7 @@ class FakeCursor:
             self.result = {
                 "enabled": 1,
                 "stop_all_messages": self.stop_all,
+                "execution_time": time(9, 0),
             }
         elif "select timezone, reminders_enabled, email_enabled" in sql:
             self.result = {
@@ -768,7 +769,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(
             cursor.records_created[0]["scheduled_time"],
-            time(0, 0),
+            time(9, 0),
         )
         self.assertEqual(
             cursor.attempt_records[0]["provider_message_id"],
@@ -836,7 +837,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
 
     def test_automatic_scheduler_persists_overdue_skip_once(self):
         now = datetime(
-            2026, 12, 1, 9, 0, tzinfo=ZoneInfo("America/New_York")
+            2026, 12, 1, 10, 0, tzinfo=ZoneInfo("America/New_York")
         )
         result, cursor, send = self.run_scheduler(
             run_type="automatic",
@@ -880,7 +881,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             attempts=0,
             run_type="automatic",
             now=datetime(
-                2026, 12, 1, 9, 0, tzinfo=ZoneInfo("America/New_York")
+                2026, 12, 1, 10, 0, tzinfo=ZoneInfo("America/New_York")
             ),
         )
 
@@ -1104,8 +1105,8 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         rules = [
             {
                 "id": 2,
-                "rule_code": "1_DAY",
-                "name": "1 Day Before",
+                "rule_code": "DAILY",
+                "name": "Daily Reminder",
                 "interval_unit": "days",
                 "interval_value": 1,
             },
@@ -1129,10 +1130,10 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
         )[3]
 
-        self.assertEqual(
-            [rule["rule_code"] for _, rule in due],
-            ["1_DAY", "EXPIRY_DAY"],
-        )
+        codes = [rule["rule_code"] for _, rule in due]
+        self.assertIn("DAILY", codes)
+        self.assertIn("EXPIRY_DAY", codes)
+        self.assertEqual(len(set(codes)), 2)
 
     def test_failure_records_provider_reason_and_is_not_reported_as_sent(self):
         result, cursor, send = self.run_scheduler(
@@ -1787,6 +1788,94 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.records_created, [])
         send.assert_not_called()
 
+    def test_daily_status_keys_distinguish_dates_and_cycles_for_slack(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        first = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "_scheduled_at": datetime(2026, 12, 1, 9, 0),
+        }
+        second = dict(
+            first,
+            _scheduled_at=datetime(2026, 12, 2, 9, 0),
+        )
+        other_cycle = dict(
+            first,
+            renewal_cycle_id="cycle-2",
+        )
+
+        first_key = scheduler_model._reminder_status_key(first, rule)
+        second_key = scheduler_model._reminder_status_key(second, rule)
+        cycle_key = scheduler_model._reminder_status_key(other_cycle, rule)
+
+        self.assertNotEqual(first_key, second_key)
+        self.assertNotEqual(first_key, cycle_key)
+
+        current, missed = scheduler_model._partition_automatic_due_reminders(
+            [(first, rule), (second, rule)],
+            datetime(2026, 12, 2, 9, 0),
+            {
+                first_key: {
+                    "status": "sent",
+                    "attempt_count": 1,
+                }
+            },
+        )
+        self.assertEqual(
+            [item["_scheduled_at"].date() for item, _ in current],
+            [date(2026, 12, 2)],
+        )
+        self.assertEqual(missed, [])
+
+    def test_slack_dynamic_daily_wording_matches_email_helper(self):
+        item = {"expiry_date": datetime(2027, 12, 17, 9, 0)}
+        rule = {
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        for remaining, expected in (
+            (20, "Before 20 Days"),
+            (10, "Before 10 Days"),
+            (2, "Before 2 Days"),
+            (1, "Before 1 Day"),
+            (0, "On Expiry Date"),
+        ):
+            scheduled = item["expiry_date"] - timedelta(days=remaining)
+            wording = scheduler_model._reminder_interval_text(
+                item,
+                rule,
+                scheduled,
+                "America/New_York",
+            )
+            rendered = scheduler_model.render_template(
+                "{reminder_interval}",
+                {**item, "rule_name": wording},
+                source_timezone="America/New_York",
+            )
+            with self.subTest(remaining=remaining):
+                self.assertEqual(rendered, expected)
+
+    def test_historical_one_day_rule_keeps_legacy_key(self):
+        rule = {
+            "id": 2,
+            "rule_code": "1_DAY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+        }
+        key = scheduler_model._reminder_status_key(item, rule)
+        self.assertEqual(key, (11, 2, "cycle-1"))
+
     def test_a_different_renewal_cycle_can_be_sent_independently(self):
         existing = {
             "id": 42,
@@ -1829,8 +1918,8 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 tzinfo=ZoneInfo("America/New_York"),
             ),
         )
-        self.assertEqual(early_result["successfulNotifications"], 1)
-        early_send.assert_called_once()
+        self.assertIsNone(early_result)
+        early_send.assert_not_called()
 
         result, cursor, send = self.run_scheduler(
             run_type="automatic",
@@ -1844,12 +1933,12 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
     def test_automatic_scheduler_processes_due_reminders_at_arbitrary_time(self):
         result, cursor, send = self.run_scheduler(
             run_type="automatic",
-            expiry_date=datetime(2026, 12, 3, 13, 0),
+            expiry_date=datetime(2026, 12, 3, 9, 0),
             now=datetime(
                 2026,
                 12,
                 3,
-                13,
+                9,
                 0,
                 tzinfo=ZoneInfo("America/New_York"),
             ),
@@ -1858,21 +1947,21 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["successfulNotifications"], 1)
         self.assertEqual(
             cursor.run_records[0]["params"][1],
-            datetime(2026, 12, 3, 13, 0),
+            datetime(2026, 12, 3, 9, 0),
         )
         send.assert_called_once()
 
     def test_automatic_scheduler_interprets_summer_time_in_new_york(self):
         result, cursor, send = self.run_scheduler(
             run_type="automatic",
-            expiry_date=datetime(2026, 7, 3, 13, 0),
-            now=datetime(2026, 7, 3, 17, 0, tzinfo=timezone.utc),
+            expiry_date=datetime(2026, 7, 3, 9, 0),
+            now=datetime(2026, 7, 3, 13, 0, tzinfo=timezone.utc),
         )
 
         self.assertEqual(result["successfulNotifications"], 1)
         self.assertEqual(
             cursor.run_records[0]["params"][1],
-            datetime(2026, 7, 3, 13, 0),
+            datetime(2026, 7, 3, 9, 0),
         )
         send.assert_called_once()
 

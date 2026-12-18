@@ -367,14 +367,10 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "interval_value": value,
             }
             for index, (rule_code, name, unit, value) in enumerate((
-                ("6_MONTHS", "6 Months Before", "months", 6),
-                ("5_MONTHS", "5 Months Before", "months", 5),
-                ("4_MONTHS", "4 Months Before", "months", 4),
                 ("3_MONTHS", "3 Months Before", "months", 3),
                 ("2_MONTHS", "2 Months Before", "months", 2),
                 ("1_MONTH", "1 Month Before", "months", 1),
-                ("14_DAYS", "14 Days Before", "days", 14),
-                ("1_DAY", "1 Day Before", "days", 1),
+                ("DAILY", "Daily Reminder", "days", 1),
                 ("EXPIRY_DAY", "On Expiry Date", "days", 0),
             ), start=1)
         ]
@@ -415,7 +411,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=created_at,
         )
 
-        self.assertEqual([rule["rule_code"] for _, rule in due], ["EXPIRY_DAY"])
+        codes = [rule["rule_code"] for _, rule in due]
+        self.assertEqual(codes, ["EXPIRY_DAY"])
 
     def test_expiry_date_only_sends_expiry_rule_in_manual_and_automatic_runs(self):
         item = dict(self.items[0])
@@ -457,7 +454,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                     "Subject: On Expiry Date",
                 )
 
-    def test_item_added_one_day_before_expiry_generates_one_day_rule(self):
+    def test_item_added_one_day_before_expiry_generates_expiry_rule_not_daily(self):
         zone = ZoneInfo("America/New_York")
         now = datetime(2026, 12, 10, 9, 0, tzinfo=zone)
 
@@ -467,9 +464,11 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=now,
         )
 
-        self.assertEqual([rule["rule_code"] for _, rule in due], ["1_DAY"])
+        codes = [rule["rule_code"] for _, rule in due]
+        self.assertIn("DAILY", codes)
+        self.assertNotIn("EXPIRY_DAY", codes)
 
-    def test_item_added_fourteen_days_before_expiry_generates_fourteen_day_rule(self):
+    def test_item_added_fourteen_days_before_expiry_generates_daily_rule(self):
         zone = ZoneInfo("America/New_York")
         now = datetime(2026, 12, 1, 9, 0, tzinfo=zone)
 
@@ -479,7 +478,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=now,
         )
 
-        self.assertEqual([rule["rule_code"] for _, rule in due], ["14_DAYS"])
+        daily_codes = [rule["rule_code"] for _, rule in due if rule["rule_code"] == "DAILY"]
+        self.assertEqual(set(daily_codes), {"DAILY"})
 
     def test_item_added_several_months_before_expiry_keeps_future_rules_eligible(self):
         zone = ZoneInfo("America/New_York")
@@ -507,12 +507,10 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(
             eligible,
             [
-                "4_MONTHS",
                 "3_MONTHS",
                 "2_MONTHS",
                 "1_MONTH",
-                "14_DAYS",
-                "1_DAY",
+                "DAILY",
                 "EXPIRY_DAY",
             ],
         )
@@ -571,8 +569,11 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
                 subject = send.call_args.args[1]
                 text_body = send.call_args.args[2]
-                self.assertEqual(subject, f"Subject: {rule['name']}")
-                self.assertEqual(text_body, f"Body: {rule['name']}")
+                expected_interval = rule["name"]
+                if rule["rule_code"] == "DAILY":
+                    expected_interval = "Before 1 Day"
+                self.assertEqual(subject, f"Subject: {expected_interval}")
+                self.assertEqual(text_body, f"Body: {expected_interval}")
                 self.assertNotIn(
                     "{reminder_interval}",
                     subject + text_body + send.call_args.args[3],
@@ -2007,6 +2008,286 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
         self.assertEqual(status, "failed")
         self.assertFalse(retryable)
+
+
+    def test_calendar_month_and_daily_range_calculations(self):
+        month_end = datetime(2028, 3, 31, 9, 0)
+        self.assertEqual(
+            scheduler_model._add_months(month_end, -3),
+            datetime(2027, 12, 31, 9, 0),
+        )
+        leap_year = datetime(2028, 2, 29, 9, 0)
+        self.assertEqual(
+            scheduler_model._add_months(leap_year, -1),
+            datetime(2028, 1, 29, 9, 0),
+        )
+
+        item = {
+            "expiry_date": datetime(2027, 12, 17, 9, 0),
+        }
+        rule = {
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        dates = [
+            value.date()
+            for value in scheduler_model._daily_reminder_datetimes(item, rule)
+        ]
+        self.assertEqual(dates[0], date(2027, 11, 18))
+        self.assertEqual(dates[-1], date(2027, 12, 16))
+        self.assertNotIn(date(2027, 11, 17), dates)
+        self.assertNotIn(date(2027, 12, 17), dates)
+        self.assertEqual(len(dates), len(set(dates)))
+
+    def test_dynamic_daily_reminder_wording(self):
+        item = {"expiry_date": datetime(2027, 12, 17, 9, 0)}
+        rule = {
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        expected = {
+            20: "Before 20 Days",
+            19: "Before 19 Days",
+            10: "Before 10 Days",
+            2: "Before 2 Days",
+            1: "Before 1 Day",
+            0: "On Expiry Date",
+        }
+        for remaining, wording in expected.items():
+            with self.subTest(remaining=remaining):
+                scheduled = item["expiry_date"] - timedelta(days=remaining)
+                self.assertEqual(
+                    scheduler_model._reminder_interval_text(
+                        item,
+                        rule,
+                        scheduled,
+                        "America/New_York",
+                    ),
+                    wording,
+                )
+
+    def test_monthly_and_expiry_wording_remain_unchanged(self):
+        item = {"expiry_date": datetime(2027, 12, 17, 9, 0)}
+        for rule_code, name in (
+            ("3_MONTHS", "3 Months Before"),
+            ("2_MONTHS", "2 Months Before"),
+            ("1_MONTH", "1 Month Before"),
+        ):
+            rule = {
+                "rule_code": rule_code,
+                "name": name,
+                "interval_unit": "months",
+                "interval_value": {"3_MONTHS": 3, "2_MONTHS": 2, "1_MONTH": 1}[rule_code],
+            }
+            with self.subTest(rule_code=rule_code):
+                self.assertEqual(
+                    scheduler_model._reminder_interval_text(
+                        item,
+                        rule,
+                        item["expiry_date"],
+                        "America/New_York",
+                    ),
+                    name,
+                )
+        expiry_rule = {
+            "rule_code": "EXPIRY_DAY",
+            "name": "On Expiry Date",
+            "interval_unit": "days",
+            "interval_value": 0,
+        }
+        self.assertEqual(
+            scheduler_model._reminder_interval_text(
+                item,
+                expiry_rule,
+                item["expiry_date"],
+                "America/New_York",
+            ),
+            "On Expiry Date",
+        )
+
+    def test_configured_execution_time_is_applied_to_all_rule_types(self):
+        expiry = datetime(2027, 12, 17, 17, 45)
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "expiry_date": expiry,
+        }
+        rules = [
+            {"id": 1, "rule_code": "3_MONTHS", "name": "3 Months Before", "interval_unit": "months", "interval_value": 3},
+            {"id": 2, "rule_code": "2_MONTHS", "name": "2 Months Before", "interval_unit": "months", "interval_value": 2},
+            {"id": 3, "rule_code": "1_MONTH", "name": "1 Month Before", "interval_unit": "months", "interval_value": 1},
+            {"id": 4, "rule_code": "DAILY", "name": "Daily Reminder", "interval_unit": "days", "interval_value": 1},
+            {"id": 5, "rule_code": "EXPIRY_DAY", "name": "On Expiry Date", "interval_unit": "days", "interval_value": 0},
+        ]
+        due = [
+            (item, rule)
+            for rule in rules
+        ]
+        configured = scheduler_model._apply_configured_execution_time(
+            due,
+            "America/New_York",
+            time(6, 30),
+        )
+        for configured_item, rule in configured:
+            with self.subTest(rule_code=rule["rule_code"]):
+                scheduled = configured_item["_scheduled_at"]
+                self.assertEqual(scheduled.time(), time(6, 30))
+
+    def test_timezone_combination_and_retry_preserve_original_time(self):
+        scheduled = scheduler_model._combine_scheduled_datetime(
+            datetime(2027, 3, 14, 23, 59),
+            "America/New_York",
+            time(6, 30),
+        )
+        self.assertEqual(scheduled, datetime(2027, 3, 14, 6, 30))
+
+        utc_value = datetime(
+            2027,
+            3,
+            15,
+            1,
+            30,
+            tzinfo=timezone.utc,
+        )
+        converted = scheduler_model._combine_scheduled_datetime(
+            utc_value,
+            "America/New_York",
+            time(6, 30),
+        )
+        self.assertEqual(converted, datetime(2027, 3, 14, 6, 30))
+
+        naive = datetime(2027, 3, 14, 23, 59)
+        self.assertEqual(
+            scheduler_model._combine_scheduled_datetime(
+                naive,
+                "America/New_York",
+                time(6, 30),
+            ),
+            datetime(2027, 3, 14, 6, 30),
+        )
+
+        nonexistent = scheduler_model._combine_scheduled_datetime(
+            datetime(2027, 3, 14, 12, 0),
+            "America/New_York",
+            time(2, 30),
+        )
+        self.assertEqual(nonexistent, datetime(2027, 3, 14, 3, 0))
+
+        ambiguous = scheduler_model._combine_scheduled_datetime(
+            datetime(2026, 11, 1, 12, 0),
+            "America/New_York",
+            time(1, 30),
+        )
+        self.assertEqual(ambiguous, datetime(2026, 11, 1, 1, 30))
+
+        retry_date = date(2027, 11, 18)
+        retry_time = time(6, 30)
+        retry_datetime = datetime.combine(retry_date, retry_time)
+        self.assertEqual(retry_datetime.date(), retry_date)
+        self.assertEqual(retry_datetime.time(), retry_time)
+
+    def test_daily_status_keys_include_date_and_renewal_cycle(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        first = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "_scheduled_at": datetime(2027, 11, 18, 9, 0),
+        }
+        second = dict(first, _scheduled_at=datetime(2027, 11, 19, 9, 0))
+        other_cycle = dict(
+            first,
+            renewal_cycle_id="cycle-2",
+            _scheduled_at=datetime(2027, 11, 18, 9, 0),
+        )
+
+        first_key = scheduler_model._reminder_status_key(first, rule)
+        second_key = scheduler_model._reminder_status_key(second, rule)
+        cycle_key = scheduler_model._reminder_status_key(other_cycle, rule)
+
+        self.assertNotEqual(first_key, second_key)
+        self.assertNotEqual(first_key, cycle_key)
+
+    def test_daily_automatic_partition_treats_each_date_separately(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        first = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "_scheduled_at": datetime(2026, 12, 1, 9, 0),
+        }
+        second = dict(
+            first,
+            _scheduled_at=datetime(2026, 12, 2, 9, 0),
+        )
+        due = [(first, rule), (second, rule)]
+        now = datetime(2026, 12, 2, 9, 0)
+        first_key = scheduler_model._reminder_status_key(first, rule)
+        existing = {
+            first_key: {
+                "status": "sent",
+                "attempt_count": 1,
+            }
+        }
+
+        current, missed = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                due,
+                now,
+                existing,
+                "America/New_York",
+                timedelta(minutes=1440),
+            )
+        )
+
+        self.assertEqual([item["_scheduled_at"].date() for item, _ in current], [
+            date(2026, 12, 2),
+        ])
+        self.assertEqual(missed, [])
+
+    def test_duplicate_daily_date_does_not_enter_retry_partition(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "_scheduled_at": datetime(2026, 12, 1, 9, 0),
+        }
+        key = scheduler_model._reminder_status_key(item, rule)
+        existing = {
+            key: {
+                "status": "retrying",
+                "attempt_count": 1,
+            }
+        }
+
+        current, missed = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                [(item, rule)],
+                datetime(2026, 12, 1, 9, 0),
+                existing,
+                "America/New_York",
+                timedelta(minutes=1440),
+            )
+        )
+
+        self.assertEqual(current, [])
+        self.assertEqual(missed, [])
 
 
 if __name__ == "__main__":

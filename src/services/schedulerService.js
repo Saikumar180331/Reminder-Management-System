@@ -220,6 +220,9 @@ export function getRuleScheduledDate(expiryDate, rule) {
 }
 
 export function formatRuleInterval(rule) {
+  if (rule.ruleCode === "DAILY") {
+    return "Daily Reminder";
+  }
   if (rule.intervalUnit === "months") {
     return `${rule.intervalValue} ${Number(rule.intervalValue) === 1 ? "Month" : "Months"} Before`;
   }

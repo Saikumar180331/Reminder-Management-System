@@ -11,7 +11,9 @@ const DEMO_ITEM = {
   item_name: "Laptop",
   expiry_date: "2026-12-10T10:22:00"
 };
-const DEMO_INTERVAL = "14 Days Before";
+const DEMO_INTERVAL = "1 Month Before";
+const DAILY_DEMO_INTERVAL = "Before 20 Days";
+const EXPIRY_DEMO_INTERVAL = "On Expiry Date";
 
 function TemplatePreview({ channel, template, companyName, timeZone }) {
   const displayCompanyName = companyName?.trim() || "Reminder Management System";
@@ -20,6 +22,24 @@ function TemplatePreview({ channel, template, companyName, timeZone }) {
     channel === "slack" ? {} : DEMO_EMPLOYEE,
     DEMO_ITEM,
     DEMO_INTERVAL,
+    displayCompanyName,
+    SETTINGS_PREVIEW_PLACEHOLDERS,
+    timeZone
+  );
+  const dailyGenerated = generateNotification(
+    template,
+    channel === "slack" ? {} : DEMO_EMPLOYEE,
+    DEMO_ITEM,
+    DAILY_DEMO_INTERVAL,
+    displayCompanyName,
+    SETTINGS_PREVIEW_PLACEHOLDERS,
+    timeZone
+  );
+  const expiryGenerated = generateNotification(
+    template,
+    channel === "slack" ? {} : DEMO_EMPLOYEE,
+    DEMO_ITEM,
+    EXPIRY_DEMO_INTERVAL,
     displayCompanyName,
     SETTINGS_PREVIEW_PLACEHOLDERS,
     timeZone
@@ -41,6 +61,10 @@ function TemplatePreview({ channel, template, companyName, timeZone }) {
           <pre>{generated.message}</pre>
         </div>
       )}
+      <div className="notification-template-preview-intervals">
+        <p><strong>DAILY preview:</strong> {dailyGenerated.message}</p>
+        <p><strong>Expiry-day preview:</strong> {expiryGenerated.message}</p>
+      </div>
       {channel === "sms" && (
         <div className="notification-template-sms-preview">
           <pre>{generated.message}</pre>

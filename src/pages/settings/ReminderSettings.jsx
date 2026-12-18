@@ -1,19 +1,7 @@
 import { useState } from "react";
 
-const DEFAULT_DAY_OPTIONS = [30, 14, 7, 3, 1];
-
 function ReminderSettings({ value, onSave, isSaving }) {
   const [form, setForm] = useState(value);
-
-  const toggleDay = day => {
-    setForm(previous => {
-      const currentDays = previous.daysBefore || [];
-      const daysBefore = currentDays.includes(day)
-        ? currentDays.filter(value => value !== day)
-        : [...currentDays, day].sort((first, second) => second - first);
-      return { ...previous, daysBefore };
-    });
-  };
 
   const toggleRule = ruleCode => {
     setForm(previous => {
@@ -25,11 +13,6 @@ function ReminderSettings({ value, onSave, isSaving }) {
       return { ...previous, rules };
     });
   };
-
-  const dayOptions = [...new Set([
-    ...DEFAULT_DAY_OPTIONS,
-    ...(form.daysBefore || [])
-  ])].sort((first, second) => second - first);
 
   return (
     <form
@@ -53,27 +36,6 @@ function ReminderSettings({ value, onSave, isSaving }) {
       </label>
 
       <fieldset className="reminder-intervals" disabled={!form.enabled}>
-        <legend>Default reminder days</legend>
-        <div className="reminder-interval-options">
-          {dayOptions.map(day => (
-            <label
-              className="reminder-interval-option"
-              htmlFor={`reminder-day-${day}`}
-              key={day}
-            >
-              <input
-                checked={(form.daysBefore || []).includes(day)}
-                id={`reminder-day-${day}`}
-                onChange={() => toggleDay(day)}
-                type="checkbox"
-              />
-              {day === 0 ? "On expiry date" : `${day} days before`}
-            </label>
-          ))}
-        </div>
-      </fieldset>
-
-      <fieldset className="reminder-intervals" disabled={!form.enabled}>
         <legend>Reminder rules</legend>
         <div className="reminder-interval-options">
           {form.rules.map(rule => (
@@ -91,9 +53,13 @@ function ReminderSettings({ value, onSave, isSaving }) {
               <span>
                 <strong>{rule.name}</strong>
                 <small>
-                  {rule.interval_value === 0
-                    ? "Expiry date"
-                    : `${rule.interval_value} ${rule.interval_unit} before`}
+                  {rule.ruleCode === "DAILY"
+                    ? "Every day after the 1-month reminder until expiry"
+                    : rule.intervalValue === 0
+                      ? "On expiry date"
+                      : `${rule.intervalValue} ${rule.intervalUnit === "months"
+                        ? (rule.intervalValue === 1 ? "month" : "months")
+                        : (rule.intervalValue === 1 ? "day" : "days")} before`}
                 </small>
               </span>
             </label>

@@ -57,6 +57,15 @@ EMAIL_PENDING_OUTCOME_UNKNOWN = (
     "duplicate email."
 )
 
+SUPPORTED_REMINDER_RULE_CODES = frozenset({
+    "3_MONTHS",
+    "2_MONTHS",
+    "1_MONTH",
+    "DAILY",
+    "EXPIRY_DAY",
+})
+DAILY_REMINDER_RULE_CODE = "DAILY"
+
 class SchedulerDatabaseUnavailableError(Exception):
     pass
 
@@ -94,7 +103,153 @@ def _scheduled_datetime(expiry_date, interval_unit, interval_value):
     return expiry_date - timedelta(days=int(interval_value))
 
 
+def _is_daily_rule(rule):
+    return (
+        isinstance(rule, dict)
+        and rule.get("rule_code") == DAILY_REMINDER_RULE_CODE
+    )
+
+
+def _reminder_status_key(item, rule):
+    base = (
+        item["item_record_id"],
+        rule["id"],
+        item.get("renewal_cycle_id"),
+    )
+    if _is_daily_rule(rule):
+        return base + (_scheduled_datetime_for(item, rule).date(),)
+    return base
+
+
+def _scheduled_datetime_for(item, rule):
+    if item.get("_scheduled_at") is not None:
+        return as_local_datetime(item["_scheduled_at"])
+    return _scheduled_datetime(
+        item["expiry_date"],
+        rule["interval_unit"],
+        rule["interval_value"],
+    )
+
+
+def _combine_scheduled_datetime(date_value, timezone_name, execution_time):
+    zone = ZoneInfo(timezone_name)
+    if isinstance(date_value, datetime):
+        if date_value.tzinfo is not None:
+            local_date = date_value.astimezone(zone).date()
+        else:
+            local_date = date_value.date()
+    elif isinstance(date_value, date):
+        local_date = date_value
+    else:
+        local_date = as_local_datetime(date_value).date()
+
+    configured_time = (
+        _as_time(execution_time)
+        if execution_time is not None
+        else time(9, 0)
+    )
+    candidate = datetime.combine(local_date, configured_time)
+
+    for minute_offset in range(24 * 60 + 1):
+        resolved = candidate + timedelta(minutes=minute_offset)
+        aware = resolved.replace(tzinfo=zone, fold=0)
+        round_trip = aware.astimezone(timezone.utc).astimezone(zone)
+        if round_trip.replace(tzinfo=None) == resolved:
+            return resolved
+
+    return candidate
+
+
+def _apply_configured_execution_time(due, timezone_name, execution_time):
+    configured_due = []
+    for item, rule in due:
+        base_scheduled_at = _scheduled_datetime_for(item, rule)
+        scheduled_at = _combine_scheduled_datetime(
+            base_scheduled_at,
+            timezone_name,
+            execution_time,
+        )
+        configured_item = dict(item)
+        configured_item["_scheduled_at"] = scheduled_at
+        configured_due.append((configured_item, rule))
+    return configured_due
+
+
+def _reminder_interval_text(item, rule, scheduled_at, timezone_name):
+    if _is_daily_rule(rule):
+        expiry_value = item["expiry_date"]
+        zone = ZoneInfo(timezone_name)
+        if hasattr(expiry_value, "tzinfo") and expiry_value.tzinfo is not None:
+            expiry_date = expiry_value.astimezone(zone).date()
+        else:
+            expiry_date = as_local_datetime(expiry_value).date()
+        if hasattr(scheduled_at, "tzinfo") and scheduled_at.tzinfo is not None:
+            scheduled_date = scheduled_at.astimezone(zone).date()
+        else:
+            scheduled_date = as_local_datetime(scheduled_at).date()
+        remaining = max(0, (expiry_date - scheduled_date).days)
+        if remaining == 0:
+            return "On Expiry Date"
+        return f"Before {remaining} {'Day' if remaining == 1 else 'Days'}"
+    if rule.get("rule_code") == "EXPIRY_DAY":
+        return "On Expiry Date"
+    return str(rule.get("name") or "")
+
+
+def _daily_reminder_datetimes(item, rule):
+    if not _is_daily_rule(rule):
+        return [_scheduled_datetime(
+            item["expiry_date"],
+            rule["interval_unit"],
+            rule["interval_value"],
+        )]
+
+    expiry = as_local_datetime(item["expiry_date"])
+    one_month_before = _add_months(expiry, -1)
+    first_daily = one_month_before + timedelta(days=1)
+    dates = []
+    current = first_daily
+    while current.date() < expiry.date():
+        dates.append(expiry.replace(
+            year=current.year,
+            month=current.month,
+            day=current.day,
+        ))
+        current += timedelta(days=1)
+    return dates
+
+
+def _expand_due_reminders(items, rules, now):
+    now = as_local_datetime(now)
+    due = []
+    for item in items:
+        expiry = as_local_datetime(item["expiry_date"])
+        if expiry.date() < now.date():
+            continue
+        for rule in rules:
+            if rule.get("rule_code") not in SUPPORTED_REMINDER_RULE_CODES:
+                continue
+            for scheduled_at in _daily_reminder_datetimes(item, rule):
+                if scheduled_at <= now:
+                    if _is_daily_rule(rule):
+                        synthetic_item = dict(item)
+                        synthetic_item["_scheduled_at"] = scheduled_at
+                        due.append((synthetic_item, rule))
+                    else:
+                        due.append((item, rule))
+    return due
+
+
 def _is_rule_scheduled_after_item_creation(item, rule, timezone_name):
+    if _is_daily_rule(rule) and item.get("_scheduled_at") is not None:
+        return True
+    if _is_daily_rule(rule):
+        scheduled_at = _add_months(
+            as_local_datetime(item["expiry_date"]),
+            -1,
+        ) + timedelta(days=1)
+    else:
+        scheduled_at = _scheduled_datetime_for(item, rule)
     created_at_utc = datetime.fromtimestamp(
         float(item["created_at_timestamp"]),
         timezone.utc,
@@ -102,11 +257,6 @@ def _is_rule_scheduled_after_item_creation(item, rule, timezone_name):
     created_at_local = created_at_utc.astimezone(
         ZoneInfo(timezone_name)
     ).replace(tzinfo=None)
-    scheduled_at = _scheduled_datetime(
-        item["expiry_date"],
-        rule["interval_unit"],
-        rule["interval_value"],
-    )
     return scheduled_at >= created_at_local or (
         int(rule["interval_value"]) == 0
         and scheduled_at.date() == created_at_local.date()
@@ -892,16 +1042,7 @@ def _get_due_reminders(
             "subject": row.get("subject"),
         }
 
-    due = [
-        (item, rule)
-        for item in items
-        for rule in rules
-        if _scheduled_datetime(
-            item["expiry_date"],
-            rule["interval_unit"],
-            rule["interval_value"],
-        ) <= now
-    ]
+    due = _expand_due_reminders(items, rules, now)
     return items, rules, templates, due
 
 
@@ -920,6 +1061,8 @@ def _get_existing_slack_reminder_statuses(cursor, due):
                 rl.item_record_id,
                 rl.reminder_rule_id,
                 rl.renewal_cycle_id,
+                rl.scheduled_date,
+                rr.rule_code,
                 rl.status,
                 rl.retry_count,
                 (
@@ -928,6 +1071,7 @@ def _get_existing_slack_reminder_statuses(cursor, due):
                     WHERE attempts.reminder_log_id = rl.id
                 ) AS attempt_count
             FROM reminder_log AS rl
+            JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
             WHERE rl.channel = 'slack'
                 AND rl.item_record_id IN ({item_placeholders})
                 AND rl.reminder_rule_id IN ({rule_placeholders})
@@ -936,9 +1080,20 @@ def _get_existing_slack_reminder_statuses(cursor, due):
     )
     return {
         (
-            row["item_record_id"],
-            row["reminder_rule_id"],
-            row["renewal_cycle_id"],
+            (
+                row["item_record_id"],
+                row["reminder_rule_id"],
+                row["renewal_cycle_id"],
+                row["scheduled_date"].date()
+                if hasattr(row["scheduled_date"], "date")
+                else row["scheduled_date"],
+            )
+            if row.get("rule_code") == DAILY_REMINDER_RULE_CODE
+            else (
+                row["item_record_id"],
+                row["reminder_rule_id"],
+                row["renewal_cycle_id"],
+            )
         ): row
         for row in cursor.fetchall()
     }
@@ -950,11 +1105,7 @@ def _partition_automatic_due_reminders(due, now, existing_reminders):
     current_due = []
     missed_due = []
     for item, rule in due:
-        cycle_key = (
-            item["item_record_id"],
-            rule["id"],
-            item.get("renewal_cycle_id"),
-        )
+        cycle_key = _reminder_status_key(item, rule)
         existing = existing_reminders.get(cycle_key)
         if existing:
             status = existing.get("status") if isinstance(existing, dict) else existing
@@ -962,11 +1113,7 @@ def _partition_automatic_due_reminders(due, now, existing_reminders):
             if status not in {"scheduled", "skipped"} or attempt_count:
                 continue
 
-        scheduled_at = _scheduled_datetime(
-            item["expiry_date"],
-            rule["interval_unit"],
-            rule["interval_value"],
-        )
+        scheduled_at = _scheduled_datetime_for(item, rule)
         if scheduled_at > now:
             continue
 
@@ -995,11 +1142,7 @@ def _partition_automatic_email_due_reminders(
     missed_due = []
 
     for item, rule in due:
-        cycle_key = (
-            item["item_record_id"],
-            rule["id"],
-            item.get("renewal_cycle_id"),
-        )
+        cycle_key = _reminder_status_key(item, rule)
         existing = existing_reminders.get(cycle_key)
         if existing:
             status = existing.get("status") if isinstance(existing, dict) else existing
@@ -1011,11 +1154,7 @@ def _partition_automatic_email_due_reminders(
             if status not in {"scheduled", "skipped"} or attempt_count:
                 continue
 
-        scheduled_at = _scheduled_datetime(
-            item["expiry_date"],
-            rule["interval_unit"],
-            rule["interval_value"],
-        )
+        scheduled_at = _scheduled_datetime_for(item, rule)
         if scheduled_at.tzinfo is None:
             scheduled_at = scheduled_at.replace(tzinfo=zone)
         else:
@@ -1047,8 +1186,14 @@ def _record_slack_processing_status(
     if status not in {"scheduled", "skipped"}:
         raise ValueError("Only scheduled or skipped reminder records can be persisted.")
 
+    scheduled_date = scheduled_at.date()
+    scheduled_condition = ""
+    params = [item["item_record_id"], rule["id"], cycle_id]
+    if _is_daily_rule(rule):
+        scheduled_condition = "AND rl.scheduled_date = %s"
+        params.append(scheduled_date)
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id,
             rl.status,
@@ -1062,9 +1207,10 @@ def _record_slack_processing_status(
             AND rl.item_record_id = %s
             AND rl.reminder_rule_id = %s
             AND rl.renewal_cycle_id <=> %s
+            {scheduled_condition}
         FOR UPDATE
         """,
-        (item["item_record_id"], rule["id"], cycle_id),
+        tuple(params),
     )
     existing = cursor.fetchone()
     if existing is not None:
@@ -1154,8 +1300,14 @@ def _record_email_processing_status(
     if status not in {"scheduled", "skipped"}:
         raise ValueError("Only scheduled or skipped reminder records can be persisted.")
 
+    scheduled_date = scheduled_at.date()
+    scheduled_condition = ""
+    params = [item["item_record_id"], rule["id"], cycle_id]
+    if _is_daily_rule(rule):
+        scheduled_condition = "AND rl.scheduled_date = %s"
+        params.append(scheduled_date)
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id,
             rl.status,
@@ -1169,9 +1321,10 @@ def _record_email_processing_status(
             AND rl.reminder_rule_id = %s
             AND rl.renewal_cycle_id <=> %s
             AND rl.channel = 'email'
+            {scheduled_condition}
         FOR UPDATE
         """,
-        (item["item_record_id"], rule["id"], cycle_id),
+        tuple(params),
     )
     existing = cursor.fetchone()
     if existing is not None:
@@ -1258,7 +1411,7 @@ def run_safe_scheduler(admin_id, now=None):
     try:
         cursor.execute(
             """
-            SELECT enabled, stop_all_messages
+            SELECT enabled, stop_all_messages, execution_time
             FROM scheduler_settings
             WHERE id = 1
             FOR UPDATE
@@ -1289,6 +1442,11 @@ def run_safe_scheduler(admin_id, now=None):
             cursor,
             local_now_naive,
             timezone_name,
+        )
+        due = _apply_configured_execution_time(
+            due,
+            timezone_name,
+            settings.get("execution_time"),
         )
         existing_email_reminders = _get_existing_email_reminder_statuses(
             cursor,
@@ -1333,11 +1491,7 @@ def run_safe_scheduler(admin_id, now=None):
         skipped_reminders = []
         if run_status != "paused":
             for item, rule in due:
-                scheduled_at = _scheduled_datetime(
-                    item["expiry_date"],
-                    rule["interval_unit"],
-                    rule["interval_value"],
-                )
+                scheduled_at = _scheduled_datetime_for(item, rule)
                 recipient_active = (
                     item["recipient_id"]
                     and item["recipient_status"] == "active"
@@ -1450,11 +1604,7 @@ def run_safe_scheduler(admin_id, now=None):
                 processing_records += channels.count("sms")
         else:
             for item, rule in due:
-                scheduled_at = _scheduled_datetime(
-                    item["expiry_date"],
-                    rule["interval_unit"],
-                    rule["interval_value"],
-                )
+                scheduled_at = _scheduled_datetime_for(item, rule)
                 if _record_slack_processing_status(
                     cursor,
                     run_id=run_id,
@@ -1655,6 +1805,7 @@ def _get_slack_retry_candidates(cursor):
         WHERE rl.channel = 'slack'
             AND rl.status = 'retrying'
             AND rl.retry_count < %s
+            AND rr.rule_code IN ('3_MONTHS', '2_MONTHS', '1_MONTH', 'DAILY', 'EXPIRY_DAY')
             AND latest.status = 'failed'
             AND NOT EXISTS (
                 SELECT 1
@@ -1697,8 +1848,13 @@ def _reserve_slack_reminder(
     message,
     reserved_at,
 ):
+    scheduled_condition = ""
+    params = [item["item_record_id"], rule["id"], cycle_id]
+    if _is_daily_rule(rule):
+        scheduled_condition = "AND rl.scheduled_date = %s"
+        params.append(scheduled_at.date())
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id,
             rl.status,
@@ -1713,9 +1869,10 @@ def _reserve_slack_reminder(
             AND rl.reminder_rule_id = %s
             AND rl.renewal_cycle_id <=> %s
             AND rl.channel = 'slack'
+            {scheduled_condition}
         FOR UPDATE
         """,
-        (item["item_record_id"], rule["id"], cycle_id),
+        tuple(params),
     )
     existing = cursor.fetchone()
     if existing is not None and not (
@@ -2134,7 +2291,7 @@ def run_slack_scheduler(
     try:
         cursor.execute(
             """
-            SELECT enabled, stop_all_messages
+            SELECT enabled, stop_all_messages, execution_time
             FROM scheduler_settings
             WHERE id = 1
             FOR UPDATE
@@ -2167,6 +2324,11 @@ def run_slack_scheduler(
             local_now_naive,
             timezone_name,
             include_email_recipients=False,
+        )
+        due = _apply_configured_execution_time(
+            due,
+            timezone_name,
+            settings.get("execution_time"),
         )
         missed_due = []
         existing_cycles = {}
@@ -2235,17 +2397,9 @@ def run_slack_scheduler(
                 return None
             needs_skip_records = any(
                 (
-                    existing_cycles.get((
-                        item["item_record_id"],
-                        rule["id"],
-                        item.get("renewal_cycle_id"),
-                    )) is None
+                    existing_cycles.get(_reminder_status_key(item, rule)) is None
                     or (
-                        existing_cycles[(
-                            item["item_record_id"],
-                            rule["id"],
-                            item.get("renewal_cycle_id"),
-                        )].get("status")
+                        existing_cycles[_reminder_status_key(item, rule)].get("status")
                         != "skipped"
                     )
                 )
@@ -2254,11 +2408,7 @@ def run_slack_scheduler(
             if not needs_skip_records:
                 skipped_reminders = []
                 for item, rule, reason in skip_candidates:
-                    scheduled_at = _scheduled_datetime(
-                        item["expiry_date"],
-                        rule["interval_unit"],
-                        rule["interval_value"],
-                    )
+                    scheduled_at = _scheduled_datetime_for(item, rule)
                     _record_slack_processing_status(
                         cursor,
                         run_id=None,
@@ -2337,11 +2487,7 @@ def run_slack_scheduler(
 
         for item, rule in missed_due:
             reason = MISSED_AUTOMATIC_REMINDER_REASON
-            scheduled_at = _scheduled_datetime(
-                item["expiry_date"],
-                rule["interval_unit"],
-                rule["interval_value"],
-            )
+            scheduled_at = _scheduled_datetime_for(item, rule)
             _record_slack_processing_status(
                 cursor,
                 run_id=run_id,
@@ -2359,11 +2505,7 @@ def run_slack_scheduler(
 
         if run_status == "paused":
             for item, rule in due:
-                scheduled_at = _scheduled_datetime(
-                    item["expiry_date"],
-                    rule["interval_unit"],
-                    rule["interval_value"],
-                )
+                scheduled_at = _scheduled_datetime_for(item, rule)
                 _record_slack_processing_status(
                     cursor,
                     run_id=run_id,
@@ -2395,11 +2537,7 @@ def run_slack_scheduler(
                 reason = _slack_ineligibility_reason(item, slack_template)
 
                 if reason:
-                    scheduled_at = _scheduled_datetime(
-                        item["expiry_date"],
-                        rule["interval_unit"],
-                        rule["interval_value"],
-                    )
+                    scheduled_at = _scheduled_datetime_for(item, rule)
                     _record_slack_processing_status(
                         cursor,
                         run_id=run_id,
@@ -2416,11 +2554,7 @@ def run_slack_scheduler(
                     )
                     continue
 
-                scheduled_at = _scheduled_datetime(
-                    item["expiry_date"],
-                    rule["interval_unit"],
-                    rule["interval_value"],
-                )
+                scheduled_at = _scheduled_datetime_for(item, rule)
                 slack_destination = _slack_destination(item["slack_channel"])
                 eligible_reminders += 1
                 slack_item = {
@@ -2428,9 +2562,15 @@ def run_slack_scheduler(
                     "employee_id": item["slack_employee_id"],
                     "employee_name": item["slack_employee_name"],
                 }
+                interval_text = _reminder_interval_text(
+                    item,
+                    rule,
+                    scheduled_at,
+                    timezone_name,
+                )
                 message = render_template(
                     slack_template["body"],
-                    {**slack_item, "rule_name": rule["name"]},
+                    {**slack_item, "rule_name": interval_text},
                     source_timezone=timezone_name,
                 )
                 reservation, skip_reason = _reserve_slack_reminder(
@@ -2763,6 +2903,8 @@ def _get_existing_email_reminder_statuses(cursor, due):
                 rl.item_record_id,
                 rl.reminder_rule_id,
                 rl.renewal_cycle_id,
+                rl.scheduled_date,
+                rr.rule_code,
                 rl.status,
                 rl.retry_count,
                 (
@@ -2771,6 +2913,7 @@ def _get_existing_email_reminder_statuses(cursor, due):
                     WHERE attempts.reminder_log_id = rl.id
                 ) AS attempt_count
             FROM reminder_log AS rl
+            JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
             WHERE rl.channel = 'email'
                 AND rl.item_record_id IN ({item_placeholders})
                 AND rl.reminder_rule_id IN ({rule_placeholders})
@@ -2779,9 +2922,20 @@ def _get_existing_email_reminder_statuses(cursor, due):
     )
     return {
         (
-            row["item_record_id"],
-            row["reminder_rule_id"],
-            row["renewal_cycle_id"],
+            (
+                row["item_record_id"],
+                row["reminder_rule_id"],
+                row["renewal_cycle_id"],
+                row["scheduled_date"].date()
+                if hasattr(row["scheduled_date"], "date")
+                else row["scheduled_date"],
+            )
+            if row.get("rule_code") == DAILY_REMINDER_RULE_CODE
+            else (
+                row["item_record_id"],
+                row["reminder_rule_id"],
+                row["renewal_cycle_id"],
+            )
         ): row
         for row in cursor.fetchall()
     }
@@ -2792,11 +2946,7 @@ def _filter_email_due_reminders(due, existing_reminders, timezone_name, now):
     for item, rule in due:
         if _is_overdue_email_rule_on_expiry_date(item, rule, now):
             continue
-        cycle_key = (
-            item["item_record_id"],
-            rule["id"],
-            item.get("renewal_cycle_id"),
-        )
+        cycle_key = _reminder_status_key(item, rule)
         if (
             cycle_key in existing_reminders
             or _is_rule_scheduled_after_item_creation(
@@ -2862,6 +3012,7 @@ def _get_email_retry_candidates(cursor):
         WHERE rl.channel = 'email'
             AND rl.status = 'retrying'
             AND rl.retry_count < %s
+            AND rr.rule_code IN ('3_MONTHS', '2_MONTHS', '1_MONTH', 'DAILY', 'EXPIRY_DAY')
             AND latest.status = 'failed'
             AND NOT EXISTS (
                 SELECT 1
@@ -2903,8 +3054,13 @@ def _reserve_email_reminder(
     message_snapshot,
     reserved_at,
 ):
+    scheduled_condition = ""
+    params = [item["item_record_id"], rule["id"], cycle_id]
+    if _is_daily_rule(rule):
+        scheduled_condition = "AND rl.scheduled_date = %s"
+        params.append(scheduled_at.date())
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id,
             rl.status,
@@ -2919,9 +3075,10 @@ def _reserve_email_reminder(
             AND rl.reminder_rule_id = %s
             AND rl.renewal_cycle_id <=> %s
             AND rl.channel = 'email'
+            {scheduled_condition}
         FOR UPDATE
         """,
-        (item["item_record_id"], rule["id"], cycle_id),
+        tuple(params),
     )
     existing = cursor.fetchone()
     if existing is not None and not (
@@ -3583,7 +3740,7 @@ def run_email_scheduler(
     try:
         cursor.execute(
             """
-            SELECT enabled, stop_all_messages
+            SELECT enabled, stop_all_messages, execution_time
             FROM scheduler_settings
             WHERE id = 1
             FOR UPDATE
@@ -3631,6 +3788,11 @@ def run_email_scheduler(
             cursor,
             local_now_naive,
             timezone_name,
+        )
+        due = _apply_configured_execution_time(
+            due,
+            timezone_name,
+            settings.get("execution_time"),
         )
         email_template = templates.get("email", {})
         paused_reason = None
@@ -3711,16 +3873,8 @@ def run_email_scheduler(
         if run_type == "automatic" and not due and not due_retries and not recovered_pending:
             needs_skip_records = any(
                 (
-                    existing_cycles.get((
-                        item["item_record_id"],
-                        rule["id"],
-                        item.get("renewal_cycle_id"),
-                    )) is None
-                    or existing_cycles[(
-                        item["item_record_id"],
-                        rule["id"],
-                        item.get("renewal_cycle_id"),
-                    )].get("status") != "skipped"
+                    existing_cycles.get(_reminder_status_key(item, rule)) is None
+                    or existing_cycles[_reminder_status_key(item, rule)].get("status") != "skipped"
                 )
                 for item, rule, _ in skip_candidates
             )
@@ -3756,11 +3910,7 @@ def run_email_scheduler(
         reservations = []
 
         for item, rule, reason in skip_candidates:
-            scheduled_at = _scheduled_datetime(
-                item["expiry_date"],
-                rule["interval_unit"],
-                rule["interval_value"],
-            )
+            scheduled_at = _scheduled_datetime_for(item, rule)
             if _record_email_processing_status(
                 cursor,
                 run_id=run_id,
@@ -3794,6 +3944,14 @@ def run_email_scheduler(
             if reason:
                 continue
 
+            scheduled_at = _scheduled_datetime_for(item, rule)
+            interval_text = _reminder_interval_text(
+                item,
+                rule,
+                scheduled_at,
+                timezone_name,
+            )
+
             subject_template = email_template.get("subject")
             subject_template = (
                 subject_template.strip()
@@ -3807,14 +3965,14 @@ def run_email_scheduler(
                 item,
                 subject=subject_template,
                 reminder_name=rule["name"],
-                reminder_interval=rule["name"],
+                reminder_interval=interval_text,
             )
             text_body, html_body = format_email_reminder(
                 item,
                 subject,
                 template_body=email_template.get("body"),
                 reminder_name=rule["name"],
-                reminder_interval=rule["name"],
+                reminder_interval=interval_text,
             )
             email_addresses = item["email_recipient_addresses"]
             message_snapshot = _email_message_snapshot(
@@ -3823,11 +3981,6 @@ def run_email_scheduler(
                 html_body,
                 pending_email_addresses=email_addresses,
                 company_id=item["company_id"],
-            )
-            scheduled_at = _scheduled_datetime(
-                item["expiry_date"],
-                rule["interval_unit"],
-                rule["interval_value"],
             )
             email_address = email_addresses[0]
             eligible_reminders += 1

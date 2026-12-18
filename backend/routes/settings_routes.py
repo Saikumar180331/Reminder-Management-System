@@ -190,7 +190,14 @@ def _validate_reminder_days(value):
 
 
 def _validate_rules(value):
-    if not isinstance(value, list) or len(value) > 100:
+    supported_codes = {
+        "3_MONTHS",
+        "2_MONTHS",
+        "1_MONTH",
+        "DAILY",
+        "EXPIRY_DAY",
+    }
+    if not isinstance(value, list):
         raise ValueError("rules must be an array of reminder rules.")
     parsed = []
     codes = set()
@@ -200,6 +207,8 @@ def _validate_rules(value):
         code = rule["rule_code"]
         if not isinstance(code, str) or not RULE_CODE.fullmatch(code):
             raise ValueError("rule_code has an invalid format.")
+        if code not in supported_codes:
+            raise ValueError("Only the five supported reminder rules are allowed.")
         if code in codes:
             raise ValueError("Reminder rule codes must not be duplicated.")
         codes.add(code)

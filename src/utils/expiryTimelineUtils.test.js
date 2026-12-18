@@ -19,10 +19,8 @@ test("classifies future item expiry times without including past times", () => {
 
   assert.deepEqual(result.categories.find(category => category.id === "today").items
     .map(item => item.id), [1]);
-  assert.deepEqual(result.categories.find(category => category.id === "tomorrow").items
-    .map(item => item.id), [2]);
-  assert.deepEqual(result.categories.find(category => category.id === "fourteen-days").items
-    .map(item => item.id), [3]);
+  assert.deepEqual(result.categories.find(category => category.id === "daily").items
+    .map(item => item.id), [2, 3]);
   assert.equal(result.categorizedItems.length, 3);
   assert.equal(result.invalidExpiryDateCount, 1);
   assert.equal(

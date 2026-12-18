@@ -23,6 +23,15 @@ class SettingsConstraintError(Exception):
     pass
 
 
+SUPPORTED_REMINDER_RULES = {
+    "3_MONTHS": ("3 Months Before", "months", 3),
+    "2_MONTHS": ("2 Months Before", "months", 2),
+    "1_MONTH": ("1 Month Before", "months", 1),
+    "DAILY": ("Daily Reminder", "days", 1),
+    "EXPIRY_DAY": ("On Expiry Date", "days", 0),
+}
+
+
 def _get_connection():
     connection = get_db_connection()
     if connection is None:
@@ -248,6 +257,7 @@ def _fetch_reminder_settings(cursor):
         """
         SELECT rule_code, name, interval_unit, interval_value, enabled
         FROM reminder_rules
+        WHERE rule_code IN ('3_MONTHS', '2_MONTHS', '1_MONTH', 'DAILY', 'EXPIRY_DAY')
         ORDER BY
             CASE interval_unit WHEN 'months' THEN 0 ELSE 1 END,
             interval_value DESC
@@ -351,6 +361,9 @@ def update_reminder_settings(admin_id, fields):
 
 
 def create_reminder_rule(admin_id, fields):
+    raise SettingsConstraintError(
+        "New reminder rules are not allowed. Use the five supported reminder rules."
+    )
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     rule_code = (
@@ -410,6 +423,15 @@ def create_reminder_rule(admin_id, fields):
 
 
 def update_reminder_rule(admin_id, rule_code, fields):
+    if rule_code not in SUPPORTED_REMINDER_RULES:
+        raise SettingsRuleNotFoundError
+    expected = SUPPORTED_REMINDER_RULES[rule_code]
+    if "name" in fields and fields["name"] != expected[0]:
+        raise SettingsConstraintError
+    if "interval_unit" in fields and fields["interval_unit"] != expected[1]:
+        raise SettingsConstraintError
+    if "interval_value" in fields and fields["interval_value"] != expected[2]:
+        raise SettingsConstraintError
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     try:
@@ -475,6 +497,11 @@ def update_reminder_rule(admin_id, rule_code, fields):
 
 
 def delete_reminder_rule(admin_id, rule_code):
+    if rule_code not in SUPPORTED_REMINDER_RULES:
+        raise SettingsRuleNotFoundError
+    raise SettingsConstraintError(
+        "The five supported reminder rules cannot be deleted."
+    )
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     try:
