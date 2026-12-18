@@ -446,6 +446,7 @@ class SecurityHardeningTests(unittest.TestCase):
             "FLASK_DEBUG": "true",
             "BACKGROUND_SCHEDULER_ENABLED": "false",
             "CORS_ORIGINS": "https://reminder.example.test",
+            "SESSION_COOKIE_SAMESITE": "Lax",
         }
         with patch.dict(os.environ, production_environment):
             production_app = backend_app.create_app()
