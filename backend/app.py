@@ -81,7 +81,10 @@ def create_app():
     secret_key = get_secret_key()
     get_mysql_config()
 
-    same_site = os.getenv("SESSION_COOKIE_SAMESITE", "Lax").strip()
+    same_site = os.getenv(
+        "SESSION_COOKIE_SAMESITE",
+        "None" if app_env == "production" else "Lax",
+    ).strip()
     if same_site not in {"Lax", "Strict", "None"}:
         raise RuntimeError(
             "SESSION_COOKIE_SAMESITE must be Lax, Strict, or None."

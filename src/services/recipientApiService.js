@@ -13,6 +13,16 @@ async function request(path, options = {}) {
   const result = await response.json().catch(() => null);
 
   if (!response.ok) {
+    if (response.status === 401) {
+      throw new Error(
+        "Your session is missing or has expired. Sign in again, then retry."
+      );
+    }
+    if (response.status === 403) {
+      throw new Error(
+        "You are not authorized to perform this recipient action."
+      );
+    }
     throw new Error(
       result?.message || `Recipient request failed (HTTP ${response.status}).`
     );

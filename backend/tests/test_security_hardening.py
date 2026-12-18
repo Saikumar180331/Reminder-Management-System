@@ -454,6 +454,10 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertFalse(production_app.config["DEBUG"])
         self.assertTrue(production_app.config["SESSION_COOKIE_SECURE"])
         self.assertEqual(
+            production_app.config["SESSION_COOKIE_SAMESITE"],
+            "None",
+        )
+        self.assertEqual(
             production_app.test_client().get("/test-db").status_code,
             404,
         )

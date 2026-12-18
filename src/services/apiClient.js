@@ -2,7 +2,9 @@ const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim();
 
 export const API_BASE_URL = (
   configuredApiBase ||
-  `${window.location.protocol}//${window.location.hostname}:5000`
+  (import.meta.env.PROD
+    ? ""
+    : `${window.location.protocol}//${window.location.hostname}:5000`)
 ).replace(/\/+$/, "");
 
 export const SESSION_EXPIRED_EVENT = "reminder-session-expired";
@@ -29,6 +31,11 @@ async function getCsrfToken() {
 
   if (!csrfTokenRequest) {
     csrfTokenRequest = (async () => {
+      if (!API_BASE_URL) {
+        throw new Error(
+          "The API base URL is not configured for this deployment."
+        );
+      }
       let response;
       try {
         response = await fetch(`${API_BASE_URL}/api/csrf-token`, {
@@ -40,7 +47,7 @@ async function getCsrfToken() {
         });
       } catch {
         throw new Error(
-          `Could not reach Flask at ${API_BASE_URL}. Check that it is running and allows this frontend origin.`
+          "Network interruption: unable to reach the API. Check your connection and retry."
         );
       }
 
@@ -65,6 +72,12 @@ async function getCsrfToken() {
 }
 
 export async function apiFetch(path, options = {}) {
+  if (!API_BASE_URL) {
+    throw new Error(
+      "The API base URL is not configured for this deployment."
+    );
+  }
+
   const method = (options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers || {});
 
@@ -82,7 +95,7 @@ export async function apiFetch(path, options = {}) {
     });
   } catch {
     throw new Error(
-      `Could not reach Flask at ${API_BASE_URL}. Check that it is running and allows this frontend origin.`
+      "Network interruption: unable to reach the API. Check your connection and retry."
     );
   }
 

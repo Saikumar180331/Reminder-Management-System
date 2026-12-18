@@ -155,6 +155,58 @@ test("recipient updates send company email associations without legacy recipient
   }
 });
 
+test("recipient API reports authentication and network failures clearly", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+
+  globalThis.window = {
+    location: {
+      protocol: "http:",
+      hostname: "localhost"
+    },
+    dispatchEvent() {}
+  };
+
+  const server = await createServer({
+    appType: "custom",
+    configFile: false,
+    logLevel: "silent",
+    server: { middlewareMode: true }
+  });
+
+  try {
+    globalThis.fetch = async () =>
+      Response.json(
+        { message: "Authentication required." },
+        { status: 401 }
+      );
+
+    const { getCompanies } = await server.ssrLoadModule(
+      "/src/services/recipientApiService.js"
+    );
+    await assert.rejects(
+      getCompanies(),
+      /session is missing or has expired/
+    );
+
+    globalThis.fetch = async () => {
+      throw new TypeError("offline");
+    };
+    await assert.rejects(
+      getCompanies(),
+      /Network interruption/
+    );
+  } finally {
+    await server.close();
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = originalWindow;
+    }
+  }
+});
+
 test("company email API loads, adds, edits, and changes active status", async () => {
   const originalFetch = globalThis.fetch;
   const originalWindow = globalThis.window;
