@@ -223,6 +223,20 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "body": "Dear Team,\n{{company_name}}: {{item_name}} {{expiry_date}}",
         }
 
+    def test_email_scheduler_logs_substage_durations(self):
+        with self.assertLogs("models.scheduler_model", level="INFO") as logs:
+            self.run_email_scheduler()
+
+        output = "\n".join(logs.output)
+        for stage in (
+            "Email due loading duration_ms=",
+            "Email reminder filtering duration_ms=",
+            "Email reservation/claim duration_ms=",
+            "Brevo API delivery duration_ms=",
+            "Activity Log persistence duration_ms=",
+        ):
+            self.assertIn(stage, output)
+
     def run_email_scheduler(
         self,
         *,

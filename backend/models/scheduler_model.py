@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from datetime import datetime, time, timedelta, timezone
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import mysql.connector
@@ -29,8 +30,27 @@ from models.slack_service import (
 
 SCHEDULER_POLL_INTERVAL_SECONDS = 30
 logger = logging.getLogger(__name__)
+
+
+def _log_stage_duration(stage, started_at):
+    logger.info(
+        "%s duration_ms=%d.",
+        stage,
+        int((monotonic() - started_at) * 1000),
+    )
+
+
+def _record_activity_with_duration(*args, **kwargs):
+    started_at = monotonic()
+    try:
+        return record_activity(*args, **kwargs)
+    finally:
+        _log_stage_duration("Activity Log persistence", started_at)
+
+
 AUTOMATIC_DUE_GRACE_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS + 5
 DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES = 24 * 60
+DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES = 24 * 60
 MISSED_AUTOMATIC_REMINDER_REASON = (
     "Skipped because its scheduled time was more than "
     f"{AUTOMATIC_DUE_GRACE_SECONDS} seconds overdue."
@@ -309,6 +329,33 @@ def _email_catch_up_window_minutes():
     return minutes
 
 
+def _slack_catch_up_window_minutes():
+    raw_value = os.getenv(
+        "SLACK_CATCH_UP_WINDOW_MINUTES",
+        str(DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES),
+    ).strip()
+    try:
+        minutes = int(raw_value)
+        timedelta(minutes=minutes)
+    except (ValueError, OverflowError) as error:
+        raise ValueError(
+            "SLACK_CATCH_UP_WINDOW_MINUTES must be a non-negative whole number."
+        ) from error
+    if minutes < 0:
+        raise ValueError(
+            "SLACK_CATCH_UP_WINDOW_MINUTES must be a non-negative whole number."
+        )
+    return minutes
+
+
+def _slack_overdue_skip_reason(window_minutes):
+    return (
+        "Skipped because its scheduled time was more than "
+        f"{window_minutes} minutes overdue, beyond the configured Slack "
+        "catch-up window."
+    )
+
+
 def _email_overdue_skip_reason(window_minutes):
     return (
         "Skipped because its scheduled time was more than "
@@ -328,8 +375,18 @@ def _as_time(value):
     return time.fromisoformat(str(value))
 
 
-def _slack_destination(value):
-    return value.strip() if isinstance(value, str) and value.strip() else None
+def _slack_destination(
+    slack_channel=None,
+    slack_user_id=None,
+    default_channel=None,
+):
+    if isinstance(slack_channel, str) and slack_channel.strip():
+        return slack_channel.strip()
+    if isinstance(slack_user_id, str) and slack_user_id.strip():
+        return slack_user_id.strip()
+    if isinstance(default_channel, str) and default_channel.strip():
+        return default_channel.strip()
+    return None
 
 
 def _iso(value, timezone_name):
@@ -865,7 +922,11 @@ def get_upcoming_reminders(filters):
                     item["slack_recipient_id"]
                     and item["slack_recipient_status"] == "active"
                     and item["slack_recipient_enabled"]
-                    and _slack_destination(item["slack_channel"])
+                    and _slack_destination(
+                        item["slack_channel"],
+                        item.get("slack_user_id"),
+                        get_slack_configuration().default_channel,
+                    )
                     and templates.get("slack", False)
                 ):
                     channels.append("slack")
@@ -1099,9 +1160,24 @@ def _get_existing_slack_reminder_statuses(cursor, due):
     }
 
 
-def _partition_automatic_due_reminders(due, now, existing_reminders):
-    now = as_local_datetime(now)
-    cutoff = now - timedelta(seconds=AUTOMATIC_DUE_GRACE_SECONDS)
+def _partition_automatic_due_reminders(
+    due,
+    now,
+    existing_reminders,
+    timezone_name="America/New_York",
+    catch_up_window=None,
+):
+    if catch_up_window is None:
+        catch_up_window = timedelta(
+            minutes=DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES
+        )
+    zone = ZoneInfo(timezone_name)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=zone)
+    else:
+        now = now.astimezone(zone)
+    now_utc = now.astimezone(timezone.utc)
+    cutoff_utc = now_utc - catch_up_window
     current_due = []
     missed_due = []
     for item, rule in due:
@@ -1114,10 +1190,14 @@ def _partition_automatic_due_reminders(due, now, existing_reminders):
                 continue
 
         scheduled_at = _scheduled_datetime_for(item, rule)
-        if scheduled_at > now:
+        if scheduled_at.tzinfo is None:
+            scheduled_at = scheduled_at.replace(tzinfo=zone)
+        else:
+            scheduled_at = scheduled_at.astimezone(zone)
+        scheduled_utc = scheduled_at.astimezone(timezone.utc)
+        if scheduled_utc > now_utc:
             continue
-
-        if scheduled_at < cutoff:
+        if scheduled_utc < cutoff_utc:
             missed_due.append((item, rule))
             continue
         current_due.append((item, rule))
@@ -1270,7 +1350,16 @@ def _record_slack_processing_status(
     return True
 
 
-def _slack_ineligibility_reason(item, slack_template):
+def _slack_ineligibility_reason(
+    item,
+    slack_template,
+    default_channel=None,
+):
+    if default_channel is None:
+        try:
+            default_channel = get_slack_configuration().default_channel
+        except SlackConfigurationError:
+            default_channel = None
     if (
         not item["slack_recipient_id"]
         or item["slack_recipient_status"] != "active"
@@ -1278,7 +1367,11 @@ def _slack_ineligibility_reason(item, slack_template):
         return "No active recipient is assigned to this company and item."
     if not item["slack_recipient_enabled"]:
         return "Slack is disabled for the matched recipient."
-    if not _slack_destination(item["slack_channel"]):
+    if not _slack_destination(
+        item["slack_channel"],
+        item.get("slack_user_id"),
+        default_channel,
+    ):
         return "The matched recipient has no configured Slack channel."
     if not slack_template.get("enabled", False):
         return "The Slack notification template is disabled."
@@ -1676,7 +1769,7 @@ def run_safe_scheduler(admin_id, now=None):
                 run_id,
             ),
         )
-        record_activity(
+        _record_activity_with_duration(
             cursor,
             admin_id,
             "Scheduler",
@@ -1747,6 +1840,27 @@ def _skipped_slack_reminder(item, rule, reason):
     return result
 
 
+def _safe_slack_skip_category(reason):
+    lowered = str(reason or "").lower()
+    if "no active recipient" in lowered:
+        return "no_active_recipient"
+    if "slack is disabled" in lowered:
+        return "recipient_disabled"
+    if "no configured slack channel" in lowered or "no valid destination" in lowered:
+        return "no_valid_destination"
+    if "template" in lowered and "disabled" in lowered:
+        return "template_disabled"
+    if "renewal cycle" in lowered:
+        return "renewal_cycle_mismatch"
+    if "missed" in lowered or "catch-up" in lowered or "overdue" in lowered:
+        return "missed_reminder"
+    if "already sent" in lowered or "already exists" in lowered:
+        return "duplicate_delivery"
+    if "stop all" in lowered or "reminders are disabled" in lowered:
+        return "delivery_disabled"
+    return "other"
+
+
 def _attempt_time_utc(value, timezone_name):
     if value.tzinfo is None:
         value = value.replace(tzinfo=ZoneInfo(timezone_name))
@@ -1781,6 +1895,7 @@ def _get_slack_retry_candidates(cursor):
             rr.enabled AS rule_enabled,
             r.status AS recipient_status,
             r.slack_enabled,
+            r.slack_user_id,
             r.slack_channel
         FROM reminder_log AS rl
         JOIN items AS i ON i.id = rl.item_record_id
@@ -1981,8 +2096,19 @@ def _reserve_slack_reminder(
     }, None
 
 
-def _reserve_slack_retry(cursor, candidate, run_id, reserved_at):
+def _reserve_slack_retry(
+    cursor,
+    candidate,
+    run_id,
+    reserved_at,
+    default_channel=None,
+):
     attempt_number = int(candidate["retry_count"]) + 1
+    effective_destination = _slack_destination(
+        candidate.get("slack_channel"),
+        candidate.get("slack_user_id"),
+        default_channel,
+    )
     cursor.execute(
         """
         UPDATE reminder_log
@@ -1995,7 +2121,7 @@ def _reserve_slack_retry(cursor, candidate, run_id, reserved_at):
         """,
         (
             run_id,
-            candidate.get("slack_channel"),
+            effective_destination,
             candidate["reminder_log_id"],
             candidate["retry_count"],
         ),
@@ -2229,7 +2355,7 @@ def _record_slack_attempt(
         raise RuntimeError("The pending Slack reminder was not updated.")
 
     attempt_status = "sent" if success else "failed"
-    record_activity(
+    _record_activity_with_duration(
         cursor,
         admin_id,
         "Notifications",
@@ -2278,7 +2404,8 @@ def run_slack_scheduler(
 ):
     if run_type not in {"manual", "automatic"}:
         raise ValueError("run_type must be 'manual' or 'automatic'.")
-    slack_delivery_enabled = get_slack_configuration().enabled
+    slack_config = get_slack_configuration()
+    slack_delivery_enabled = slack_config.enabled
     if not slack_delivery_enabled:
         if run_type == "automatic":
             return None
@@ -2319,12 +2446,15 @@ def run_slack_scheduler(
         local_now = current.astimezone(zone)
         local_now_naive = local_now.replace(tzinfo=None)
         now_utc = local_now.astimezone(timezone.utc)
+        due_loading_started = monotonic()
         items, _, templates, due = _get_due_reminders(
             cursor,
             local_now_naive,
             timezone_name,
             include_email_recipients=False,
         )
+        _log_stage_duration("Slack due loading", due_loading_started)
+        filtering_started = monotonic()
         due = _apply_configured_execution_time(
             due,
             timezone_name,
@@ -2332,6 +2462,7 @@ def run_slack_scheduler(
         )
         missed_due = []
         existing_cycles = {}
+        slack_catch_up_window_minutes = None
 
         if run_type == "automatic":
             if (
@@ -2345,10 +2476,13 @@ def run_slack_scheduler(
                 cursor,
                 due,
             )
+            slack_catch_up_window_minutes = _slack_catch_up_window_minutes()
             due, missed_due = _partition_automatic_due_reminders(
                 due,
                 local_now_naive,
                 existing_cycles,
+                timezone_name,
+                timedelta(minutes=slack_catch_up_window_minutes),
             )
             if not include_new_due:
                 due = []
@@ -2374,19 +2508,39 @@ def run_slack_scheduler(
         slack_template = templates.get("slack", {})
         ineligible_due = []
         for item, rule in due:
-            reason = _slack_ineligibility_reason(item, slack_template)
+            reason = _slack_ineligibility_reason(
+                item,
+                slack_template,
+                slack_config.default_channel,
+            )
             if reason:
                 ineligible_due.append((item, rule, reason))
 
         missed_candidates = [
-            (item, rule, MISSED_AUTOMATIC_REMINDER_REASON)
+            (
+                item,
+                rule,
+                _slack_overdue_skip_reason(
+                    slack_catch_up_window_minutes
+                ),
+            )
             for item, rule in missed_due
         ]
         skip_candidates = missed_candidates + ineligible_due
+        _log_stage_duration(
+            "Slack reminder filtering",
+            filtering_started,
+        )
+
         if (
             run_type == "automatic"
             and not any(
-                _slack_ineligibility_reason(item, slack_template) is None
+                _slack_ineligibility_reason(
+                    item,
+                    slack_template,
+                    slack_config.default_channel,
+                )
+                is None
                 for item, rule in due
             )
             and not due_retries
@@ -2395,26 +2549,25 @@ def run_slack_scheduler(
             if not skip_candidates:
                 connection.rollback()
                 return None
+
             needs_skip_records = any(
                 (
                     existing_cycles.get(_reminder_status_key(item, rule)) is None
-                    or (
-                        existing_cycles[_reminder_status_key(item, rule)].get("status")
-                        != "skipped"
-                    )
+                    or existing_cycles[
+                        _reminder_status_key(item, rule)
+                    ].get("status") != "skipped"
                 )
                 for item, rule, _ in skip_candidates
             )
             if not needs_skip_records:
                 skipped_reminders = []
                 for item, rule, reason in skip_candidates:
-                    scheduled_at = _scheduled_datetime_for(item, rule)
                     _record_slack_processing_status(
                         cursor,
                         run_id=None,
                         item=item,
                         rule=rule,
-                        scheduled_at=scheduled_at,
+                        scheduled_at=_scheduled_datetime_for(item, rule),
                         timezone_name=timezone_name,
                         cycle_id=item.get("renewal_cycle_id"),
                         status="skipped",
@@ -2484,9 +2637,14 @@ def run_slack_scheduler(
         retry_scheduled = 0
         skipped_reminders = []
         reservations = []
+        reservation_started = monotonic()
 
         for item, rule in missed_due:
-            reason = MISSED_AUTOMATIC_REMINDER_REASON
+            reason = _slack_overdue_skip_reason(
+                slack_catch_up_window_minutes
+                if slack_catch_up_window_minutes is not None
+                else DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES
+            )
             scheduled_at = _scheduled_datetime_for(item, rule)
             _record_slack_processing_status(
                 cursor,
@@ -2534,7 +2692,11 @@ def run_slack_scheduler(
             )
         else:
             for item, rule in due:
-                reason = _slack_ineligibility_reason(item, slack_template)
+                reason = _slack_ineligibility_reason(
+                    item,
+                    slack_template,
+                    slack_config.default_channel,
+                )
 
                 if reason:
                     scheduled_at = _scheduled_datetime_for(item, rule)
@@ -2555,12 +2717,17 @@ def run_slack_scheduler(
                     continue
 
                 scheduled_at = _scheduled_datetime_for(item, rule)
-                slack_destination = _slack_destination(item["slack_channel"])
+                slack_destination = _slack_destination(
+                    item["slack_channel"],
+                    item.get("slack_user_id"),
+                    slack_config.default_channel,
+                )
                 eligible_reminders += 1
                 slack_item = {
                     **item,
                     "employee_id": item["slack_employee_id"],
                     "employee_name": item["slack_employee_name"],
+                    "slack_channel": slack_destination,
                 }
                 interval_text = _reminder_interval_text(
                     item,
@@ -2630,7 +2797,7 @@ def run_slack_scheduler(
                         """,
                         (reason, candidate["reminder_log_id"]),
                     )
-                    record_activity(
+                    _record_activity_with_duration(
                         cursor,
                         admin_id,
                         "Notifications",
@@ -2657,7 +2824,9 @@ def run_slack_scheduler(
                     continue
 
                 retry_destination = _slack_destination(
-                    candidate["slack_channel"]
+                    candidate["slack_channel"],
+                    candidate.get("slack_user_id"),
+                    slack_config.default_channel,
                 )
                 if (
                     not candidate["recipient_id"]
@@ -2708,6 +2877,7 @@ def run_slack_scheduler(
                     candidate,
                     run_id,
                     retry_time,
+                    slack_config.default_channel,
                 )
                 if skip_reason:
                     skipped_reminders.append(
@@ -2734,6 +2904,8 @@ def run_slack_scheduler(
                     },
                 })
 
+        _log_stage_duration("Slack reservation/claim", reservation_started)
+
         # Commit reservations before calling Slack so concurrent runs cannot repeat them.
         connection.commit()
 
@@ -2746,10 +2918,14 @@ def run_slack_scheduler(
             attempted_at = started_at_utc.astimezone(
                 ZoneInfo(reservation["timezone_name"])
             ).replace(tzinfo=None)
-            delivery = send_slack_message(
-                reservation["recipient"],
-                reservation["message"],
-            )
+            delivery_started = monotonic()
+            try:
+                delivery = send_slack_message(
+                    reservation["recipient"],
+                    reservation["message"],
+                )
+            finally:
+                _log_stage_duration("Slack API delivery", delivery_started)
             completed_at_utc = (
                 now_utc
                 if now is not None
@@ -2823,7 +2999,7 @@ def run_slack_scheduler(
                 run_id,
             ),
         )
-        record_activity(
+        _record_activity_with_duration(
             cursor,
             admin_id,
             "Scheduler",
@@ -2848,6 +3024,20 @@ def run_slack_scheduler(
                 "retry_scheduled": retry_scheduled,
                 "skipped": len(skipped_reminders),
                 "duplicate_skips": duplicate_skips,
+                "catch_up_window_minutes": (
+                    slack_catch_up_window_minutes
+                    if slack_catch_up_window_minutes is not None
+                    else DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES
+                ),
+                "skipped_reasons": [
+                    reminder["reason"]
+                    for reminder in skipped_reminders
+                ],
+                "skipped_reminders": skipped_reminders,
+                "skipped_categories": [
+                    _safe_slack_skip_category(reminder["reason"])
+                    for reminder in skipped_reminders
+                ],
             },
         )
         connection.commit()
@@ -3617,7 +3807,7 @@ def _record_email_attempt(
         raise RuntimeError("The pending email reminder was not updated.")
 
     attempt_status = "sent" if success else "failed"
-    record_activity(
+    _record_activity_with_duration(
         cursor,
         admin_id,
         "Notifications",
@@ -3784,11 +3974,14 @@ def run_email_scheduler(
         local_now = current.astimezone(zone)
         local_now_naive = local_now.replace(tzinfo=None)
         now_utc = local_now.astimezone(timezone.utc)
+        due_loading_started = monotonic()
         items, _, templates, due = _get_due_reminders(
             cursor,
             local_now_naive,
             timezone_name,
         )
+        _log_stage_duration("Email due loading", due_loading_started)
+        filtering_started = monotonic()
         due = _apply_configured_execution_time(
             due,
             timezone_name,
@@ -3869,6 +4062,7 @@ def run_email_scheduler(
             if paused_reason
             else ineligible_due
         )
+        _log_stage_duration("Email reminder filtering", filtering_started)
 
         if run_type == "automatic" and not due and not due_retries and not recovered_pending:
             needs_skip_records = any(
@@ -3908,6 +4102,7 @@ def run_email_scheduler(
         retry_scheduled = 0
         skipped_reminders = []
         reservations = []
+        reservation_started = monotonic()
 
         for item, rule, reason in skip_candidates:
             scheduled_at = _scheduled_datetime_for(item, rule)
@@ -4177,6 +4372,8 @@ def run_email_scheduler(
                 "timezone_name": candidate["timezone_snapshot"],
             })
 
+        _log_stage_duration("Email reservation/claim", reservation_started)
+
         connection.commit()
 
         for reservation in reservations:
@@ -4186,17 +4383,21 @@ def run_email_scheduler(
             attempted_at = started_at_utc.astimezone(
                 ZoneInfo(reservation["timezone_name"])
             ).replace(tzinfo=None)
-            delivery = send_email_message(
-                {
-                    "email_addresses": reservation["email_addresses"],
-                    "status": "active",
-                    "email_enabled": True,
-                    "company_id": reservation["item"]["company_id"],
-                },
-                reservation["message"]["subject"],
-                reservation["message"]["text_body"],
-                reservation["message"].get("html_body"),
-            )
+            delivery_started = monotonic()
+            try:
+                delivery = send_email_message(
+                    {
+                        "email_addresses": reservation["email_addresses"],
+                        "status": "active",
+                        "email_enabled": True,
+                        "company_id": reservation["item"]["company_id"],
+                    },
+                    reservation["message"]["subject"],
+                    reservation["message"]["text_body"],
+                    reservation["message"].get("html_body"),
+                )
+            finally:
+                _log_stage_duration("Brevo API delivery", delivery_started)
             completed_at_utc = (
                 now_utc if now is not None else datetime.now(timezone.utc)
             )
@@ -4261,7 +4462,7 @@ def run_email_scheduler(
                 run_id,
             ),
         )
-        record_activity(
+        _record_activity_with_duration(
             cursor,
             admin_id,
             "Scheduler",

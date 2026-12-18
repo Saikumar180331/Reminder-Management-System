@@ -20,6 +20,7 @@ os.environ.update(TEST_ENV)
 from flask import Flask
 
 import models.scheduler_worker as scheduler_worker
+import models.scheduler_model as scheduler_model
 
 
 class StopAfterWait:
@@ -68,6 +69,64 @@ class FakeConnection:
 class SchedulerWorkerTests(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
+
+    def test_worker_logs_separate_slack_and_email_stage_durations(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        with (
+            patch.object(
+                scheduler_worker,
+                "run_slack_scheduler",
+                return_value=None,
+            ),
+            patch.object(
+                scheduler_worker,
+                "run_email_scheduler",
+                return_value=None,
+            ),
+            self.assertLogs(
+                "models.scheduler_worker",
+                level="INFO",
+            ) as logs,
+        ):
+            worker._run_due_reminders()
+        output = "\n".join(logs.output)
+        self.assertIn("Automatic Slack stage duration_ms=", output)
+        self.assertIn("Automatic email stage duration_ms=", output)
+
+    def test_scheduler_substage_duration_logs_monotonic_milliseconds(self):
+        with (
+            patch.object(
+                scheduler_model,
+                "monotonic",
+                return_value=10.25,
+            ),
+            self.assertLogs("models.scheduler_model", level="INFO") as logs,
+        ):
+            scheduler_model._log_stage_duration("Slack due loading", 10.0)
+
+        self.assertIn("Slack due loading duration_ms=250.", logs.output[0])
+
+    def test_activity_log_persistence_duration_is_logged(self):
+        with (
+            patch.object(
+                scheduler_model,
+                "monotonic",
+                side_effect=[1.0, 1.012],
+            ),
+            patch.object(scheduler_model, "record_activity") as record_activity,
+            self.assertLogs("models.scheduler_model", level="INFO") as logs,
+        ):
+            scheduler_model._record_activity_with_duration(
+                object(),
+                None,
+                "Scheduler",
+                "Run summary",
+                "Details must not be logged.",
+            )
+
+        record_activity.assert_called_once()
+        self.assertIn("Activity Log persistence duration_ms=12.", logs.output[0])
+        self.assertNotIn("Details must not be logged", logs.output[0])
 
     def test_worker_starts_apscheduler_only_after_acquiring_mysql_lock(self):
         connection = FakeConnection(acquired=True)

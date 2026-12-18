@@ -3,6 +3,7 @@ import hashlib
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -124,6 +125,7 @@ class SchedulerWorker:
 
     def _run_due_reminders(self):
         with self.app.app_context():
+            slack_started = time.monotonic()
             try:
                 result = run_slack_scheduler(
                     None,
@@ -146,7 +148,13 @@ class SchedulerWorker:
                 )
             except Exception:
                 self.app.logger.exception("Automatic Slack delivery run failed.")
+            finally:
+                logger.info(
+                    "Automatic Slack stage duration_ms=%d.",
+                    int((time.monotonic() - slack_started) * 1000),
+                )
 
+            email_started = time.monotonic()
             try:
                 result = run_email_scheduler(
                     None,
@@ -165,6 +173,11 @@ class SchedulerWorker:
                     )
             except Exception:
                 self.app.logger.exception("Automatic email delivery run failed.")
+            finally:
+                logger.info(
+                    "Automatic email stage duration_ms=%d.",
+                    int((time.monotonic() - email_started) * 1000),
+                )
 
 
 def start_background_scheduler(app):

@@ -8,6 +8,7 @@ import models.activity_log_model as activity_log_model
 from models.activity_log_model import (
     _ACTIVITY_EVENTS_SQL,
     _date_range_bounds,
+    _serialize_event,
     _sanitize_details,
     record_activity,
     reset_activity_logs,
@@ -110,6 +111,61 @@ class ActivityLogModelTests(unittest.TestCase):
         self.assertIn("VALUES (%s, %s, %s", cursor.query)
         self.assertEqual(cursor.values[0:6], (9, "Items", "Item Added", "Added an item.", "item", "12"))
         self.assertEqual(json.loads(cursor.values[-1]), {"changed_fields": ["item_name"]})
+
+    def test_scheduler_aggregate_details_are_persisted_and_returned_safely(self):
+        aggregate_details = {
+            "delivery_channel": "slack",
+            "eligible_reminders": 5,
+            "sent": 3,
+            "failed": 1,
+            "skipped": 1,
+            "recovered_pending": 2,
+            "message_snapshot": "private message contents",
+            "recipient_snapshot": "private recipient",
+            "authorization": "secret",
+            "unapproved_field": "discard this",
+        }
+
+        class Cursor:
+            def execute(self, query, values):
+                self.query = query
+                self.values = values
+
+        cursor = Cursor()
+        record_activity(
+            cursor,
+            9,
+            "Scheduler",
+            "Slack Reminder Delivery Run",
+            "Run summary.",
+            entity_type="scheduler_run",
+            entity_id=77,
+            scheduler_run_id=77,
+            details=aggregate_details,
+        )
+
+        persisted = json.loads(cursor.values[-1])
+        self.assertEqual(
+            {key: persisted[key] for key in aggregate_details if key in persisted},
+            {key: value for key, value in aggregate_details.items()},
+        )
+        returned = _serialize_event({"details": persisted})["details"]
+        for field in (
+            "delivery_channel",
+            "eligible_reminders",
+            "sent",
+            "failed",
+            "skipped",
+            "recovered_pending",
+        ):
+            self.assertEqual(returned[field], aggregate_details[field])
+        for field in (
+            "message_snapshot",
+            "recipient_snapshot",
+            "authorization",
+            "unapproved_field",
+        ):
+            self.assertNotIn(field, returned)
 
     def test_reset_deletes_only_activity_records_and_commits(self):
         cursor = Mock()

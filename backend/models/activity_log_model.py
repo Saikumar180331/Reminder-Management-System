@@ -54,6 +54,13 @@ _ACTIVITY_EVENTS_SQL = """
 _SAFE_DETAIL_KEYS = {
     "fields",
     "changed_fields",
+    "delivery_channel",
+    "eligible_reminders",
+    "sent",
+    "failed",
+    "skipped",
+    "recovered_pending",
+    "retry_scheduled",
     "channel",
     "date_format",
     "attempt_number",
@@ -89,6 +96,7 @@ _SAFE_DETAIL_KEYS = {
     "catch_up_window_minutes",
     "skipped_reasons",
     "skipped_reminders",
+    "skipped_categories",
 }
 
 
@@ -281,6 +289,13 @@ def _sanitize_details(value):
             if isinstance(detail, list):
                 safe_details[key] = [
                     entry[:500]
+                    for entry in detail
+                    if isinstance(entry, str)
+                ][:100]
+        elif key == "skipped_categories":
+            if isinstance(detail, list):
+                safe_details[key] = [
+                    entry[:100]
                     for entry in detail
                     if isinstance(entry, str)
                 ][:100]
