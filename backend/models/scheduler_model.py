@@ -78,6 +78,9 @@ EMAIL_PENDING_OUTCOME_UNKNOWN = (
     "the email provider response. The reminder was not retried to avoid a "
     "duplicate email."
 )
+ITEM_EXPIRED_BEFORE_DELIVERY = (
+    "Notification cancelled because the item expired before provider delivery."
+)
 
 SUPPORTED_REMINDER_RULE_CODES = frozenset({
     "3_MONTHS",
@@ -244,21 +247,45 @@ def _daily_reminder_datetimes(item, rule):
     return dates
 
 
-def _expand_due_reminders(items, rules, now):
+def _datetime_utc(value, timezone_name):
+    value = as_local_datetime(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=ZoneInfo(timezone_name))
+    return value.astimezone(timezone.utc)
+
+
+def _scheduler_now_utc(now, timezone_name):
+    return _datetime_utc(
+        now if now is not None else datetime.now(timezone.utc),
+        timezone_name,
+    )
+
+
+def _expand_due_reminders(
+    items,
+    rules,
+    now,
+    timezone_name="America/New_York",
+):
     now = as_local_datetime(now)
+    zone = ZoneInfo(timezone_name)
+    now_utc = _datetime_utc(now, timezone_name)
     due = []
     for item in items:
-        expiry = as_local_datetime(item["expiry_date"])
-        if expiry.date() < now.date():
+        if _is_item_expired(item, now, timezone_name):
             continue
         for rule in rules:
             if rule.get("rule_code") not in SUPPORTED_REMINDER_RULE_CODES:
                 continue
             for scheduled_at in _daily_reminder_datetimes(item, rule):
-                if scheduled_at <= now:
+                if _datetime_utc(scheduled_at, timezone_name) <= now_utc:
                     if _is_daily_rule(rule):
                         synthetic_item = dict(item)
-                        synthetic_item["_scheduled_at"] = scheduled_at
+                        synthetic_item["_scheduled_at"] = (
+                            scheduled_at.astimezone(zone).replace(tzinfo=None)
+                            if scheduled_at.tzinfo is not None
+                            else scheduled_at
+                        )
                         due.append((synthetic_item, rule))
                     else:
                         due.append((item, rule))
@@ -302,20 +329,17 @@ def _is_overdue_email_rule_on_expiry_date(item, rule, now):
 
 
 def _is_item_expired(item, now, timezone_name):
-    zone = ZoneInfo(timezone_name)
-    expiry = as_local_datetime(item["expiry_date"])
-    current = as_local_datetime(now)
-    expiry_date = (
-        expiry.astimezone(zone).date()
-        if expiry.tzinfo is not None
-        else expiry.date()
+    return _datetime_utc(now, timezone_name) >= _datetime_utc(
+        item["expiry_date"],
+        timezone_name,
     )
-    current_date = (
-        current.astimezone(zone).date()
-        if current.tzinfo is not None
-        else current.date()
-    )
-    return expiry_date < current_date
+
+
+def _is_terminal_skipped_reminder(existing):
+    if not isinstance(existing, dict) or existing.get("status") != "skipped":
+        return False
+    reason = str(existing.get("error_message") or "").lower()
+    return "beyond the configured" in reason and "catch-up window" in reason
 
 
 def _database_boolean(value, field):
@@ -1167,7 +1191,7 @@ def _get_due_reminders(
             "subject": row.get("subject"),
         }
 
-    due = _expand_due_reminders(items, rules, now)
+    due = _expand_due_reminders(items, rules, now, timezone_name)
     return items, rules, templates, due
 
 
@@ -1201,6 +1225,7 @@ def _get_existing_slack_reminder_statuses(cursor, due):
                 rl.scheduled_date,
                 rr.rule_code,
                 rl.status,
+                rl.error_message,
                 rl.retry_count,
                 (
                     SELECT COUNT(*)
@@ -1262,9 +1287,18 @@ def _partition_automatic_due_reminders(
         if existing:
             status = existing.get("status") if isinstance(existing, dict) else existing
             attempt_count = int(existing.get("attempt_count") or 0) if isinstance(existing, dict) else 0
-            if status not in {"scheduled", "skipped"} or attempt_count:
+            if (
+                status not in {"scheduled", "skipped"}
+                or attempt_count
+                or _is_terminal_skipped_reminder(existing)
+            ):
                 continue
 
+        if (
+            item.get("expiry_date") is not None
+            and _is_item_expired(item, now, timezone_name)
+        ):
+            continue
         scheduled_at = _scheduled_datetime_for(item, rule)
         if scheduled_at.tzinfo is None:
             scheduled_at = scheduled_at.replace(tzinfo=zone)
@@ -1307,9 +1341,18 @@ def _partition_automatic_email_due_reminders(
                 if isinstance(existing, dict)
                 else 0
             )
-            if status not in {"scheduled", "skipped"} or attempt_count:
+            if (
+                status not in {"scheduled", "skipped"}
+                or attempt_count
+                or _is_terminal_skipped_reminder(existing)
+            ):
                 continue
 
+        if (
+            item.get("expiry_date") is not None
+            and _is_item_expired(item, now, timezone_name)
+        ):
+            continue
         scheduled_at = _scheduled_datetime_for(item, rule)
         if scheduled_at.tzinfo is None:
             scheduled_at = scheduled_at.replace(tzinfo=zone)
@@ -1353,6 +1396,7 @@ def _record_slack_processing_status(
         SELECT
             rl.id,
             rl.status,
+            rl.error_message,
             (
                 SELECT COUNT(*)
                 FROM reminder_log_attempts AS attempts
@@ -1370,6 +1414,8 @@ def _record_slack_processing_status(
     )
     existing = cursor.fetchone()
     if existing is not None:
+        if _is_terminal_skipped_reminder(existing):
+            return False
         if (
             existing["status"] in {"scheduled", "skipped"}
             and not existing["attempt_count"]
@@ -1480,6 +1526,7 @@ def _record_email_processing_status(
         SELECT
             rl.id,
             rl.status,
+            rl.error_message,
             (
                 SELECT COUNT(*)
                 FROM reminder_log_attempts AS attempts
@@ -1497,6 +1544,8 @@ def _record_email_processing_status(
     )
     existing = cursor.fetchone()
     if existing is not None:
+        if _is_terminal_skipped_reminder(existing):
+            return False
         if (
             existing["status"] in {"scheduled", "skipped"}
             and not existing["attempt_count"]
@@ -1943,7 +1992,11 @@ def _attempt_time_utc(value, timezone_name):
     return value.astimezone(timezone.utc)
 
 
-def _get_slack_retry_candidates(cursor):
+def _get_slack_retry_candidates(
+    cursor,
+    now=None,
+    timezone_name="America/New_York",
+):
     cursor.execute(
         """
         SELECT
@@ -2013,6 +2066,11 @@ def _get_slack_retry_candidates(cursor):
     )
     candidates = cursor.fetchall()
     for candidate in candidates:
+        candidate["item_expired"] = _is_item_expired(
+            candidate,
+            _scheduler_now_utc(now, timezone_name),
+            timezone_name,
+        )
         candidate["next_retry_at"] = (
             candidate["attempted_at"] + SLACK_RETRY_DELAY
         )
@@ -2041,6 +2099,8 @@ def _reserve_slack_reminder(
     message,
     reserved_at,
 ):
+    if _is_item_expired(item, reserved_at, timezone_name):
+        return None, "Reminder cancelled because the item expired before reservation."
     scheduled_condition = ""
     params = [item["item_record_id"], rule["id"], cycle_id]
     if _is_daily_rule(rule):
@@ -2051,6 +2111,7 @@ def _reserve_slack_reminder(
         SELECT
             rl.id,
             rl.status,
+            rl.error_message,
             rl.retry_count,
             (
                 SELECT COUNT(*)
@@ -2071,6 +2132,7 @@ def _reserve_slack_reminder(
     if existing is not None and not (
         existing["status"] in {"scheduled", "skipped"}
         and not int(existing["attempt_count"] or 0)
+        and not _is_terminal_skipped_reminder(existing)
     ):
         reason = (
             "Already sent - Slack reminder has already been sent for this "
@@ -2180,7 +2242,32 @@ def _reserve_slack_retry(
     run_id,
     reserved_at,
     default_channel=None,
+    current_utc=None,
+    timezone_name=None,
 ):
+    expiry_timezone = timezone_name or candidate.get(
+        "timezone_snapshot",
+        "America/New_York",
+    )
+    expiry_now = current_utc if current_utc is not None else reserved_at
+    if candidate.get("expiry_date") is not None and _is_item_expired(
+        candidate,
+        expiry_now,
+        expiry_timezone,
+    ):
+        cursor.execute(
+            """
+            UPDATE reminder_log
+            SET status = 'failed',
+                error_message = %s
+            WHERE id = %s AND status = 'retrying'
+            """,
+            (
+                "Retry cancelled because the item expired before reservation.",
+                candidate["reminder_log_id"],
+            ),
+        )
+        return None, "Retry cancelled because the item expired before reservation."
     attempt_number = int(candidate["retry_count"]) + 1
     effective_destination = _slack_destination(
         candidate.get("slack_channel"),
@@ -2595,7 +2682,7 @@ def run_slack_scheduler(
             else 0
         )
         retry_candidates = (
-            _get_slack_retry_candidates(cursor)
+            _get_slack_retry_candidates(cursor, local_now, timezone_name)
             if include_retries and slack_delivery_enabled
             else []
         )
@@ -2604,6 +2691,7 @@ def run_slack_scheduler(
             for candidate in retry_candidates
             if (
                 candidate["current_cycle_id"] != candidate["renewal_cycle_id"]
+                or candidate.get("item_expired", False)
                 or _is_retry_due(candidate, now_utc)
             )
         ]
@@ -2861,6 +2949,19 @@ def run_slack_scheduler(
                     {**slack_item, "rule_name": interval_text},
                     source_timezone=timezone_name,
                 )
+                if _is_item_expired(
+                    slack_item,
+                    _scheduler_now_utc(now, timezone_name),
+                    timezone_name,
+                ):
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(
+                            item,
+                            rule,
+                            "Reminder cancelled because the item expired before reservation.",
+                        )
+                    )
+                    continue
                 reservation, skip_reason = _reserve_slack_reminder(
                     cursor,
                     run_id=run_id,
@@ -2870,7 +2971,10 @@ def run_slack_scheduler(
                     timezone_name=timezone_name,
                     cycle_id=item["renewal_cycle_id"],
                     message=message,
-                    reserved_at=local_now_naive,
+                    reserved_at=_scheduler_now_utc(
+                        now,
+                        timezone_name,
+                    ).astimezone(zone).replace(tzinfo=None),
                 )
                 if skip_reason:
                     duplicate_skips += 1
@@ -2903,6 +3007,7 @@ def run_slack_scheduler(
                     "item_record_id": candidate["item_record_id"],
                     "item_id": candidate["item_id"],
                     "item_name": candidate["item_name"],
+                    "expiry_date": candidate["expiry_date"],
                     "employee_id": candidate["employee_id"],
                     "employee_name": candidate.get("employee_name"),
                     "slack_recipient_id": candidate["recipient_id"],
@@ -2914,6 +3019,19 @@ def run_slack_scheduler(
                 }
                 if _is_item_expired(candidate, local_now, timezone_name):
                     reason = "Retry cancelled because the item has expired."
+                    cursor.execute(
+                        """
+                        UPDATE reminder_log
+                        SET status = 'failed',
+                            error_message = %s
+                        WHERE id = %s AND status = 'retrying'
+                        """,
+                        (reason, candidate["reminder_log_id"]),
+                    )
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, reason)
+                    )
+                    continue
                 elif candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
                     reason = "Retry cancelled because the item renewal cycle changed."
                     cursor.execute(
@@ -2997,7 +3115,29 @@ def run_slack_scheduler(
                     continue
 
                 eligible_reminders += 1
-                retry_time = now_utc.astimezone(
+                if _is_item_expired(
+                    candidate,
+                    _scheduler_now_utc(now, timezone_name),
+                    timezone_name,
+                ):
+                    reason = "Retry cancelled because the item expired before reservation."
+                    cursor.execute(
+                        """
+                        UPDATE reminder_log
+                        SET status = 'failed',
+                            error_message = %s
+                        WHERE id = %s AND status = 'retrying'
+                        """,
+                        (reason, candidate["reminder_log_id"]),
+                    )
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(item, rule, reason)
+                    )
+                    continue
+                retry_time = _scheduler_now_utc(
+                    now,
+                    candidate["timezone_snapshot"],
+                ).astimezone(
                     ZoneInfo(candidate["timezone_snapshot"])
                 ).replace(tzinfo=None)
                 retry_reservation, skip_reason = _reserve_slack_retry(
@@ -3006,6 +3146,8 @@ def run_slack_scheduler(
                     run_id,
                     retry_time,
                     slack_config.default_channel,
+                    current_utc=_scheduler_now_utc(now, timezone_name),
+                    timezone_name=timezone_name,
                 )
                 if skip_reason:
                     skipped_reminders.append(
@@ -3025,6 +3167,7 @@ def run_slack_scheduler(
                         source_timezone=candidate["timezone_snapshot"],
                     ),
                     "timezone_name": candidate["timezone_snapshot"],
+                    "expiry_timezone_name": timezone_name,
                     "recipient": {
                         "status": candidate["recipient_status"],
                         "slack_enabled": bool(candidate["slack_enabled"]),
@@ -3038,26 +3181,47 @@ def run_slack_scheduler(
         connection.commit()
 
         for reservation in reservations:
-            started_at_utc = (
-                now_utc
-                if now is not None
-                else datetime.now(timezone.utc)
-            )
+            started_at_utc = _scheduler_now_utc(now, reservation["timezone_name"])
             attempted_at = started_at_utc.astimezone(
                 ZoneInfo(reservation["timezone_name"])
             ).replace(tzinfo=None)
             delivery_started = monotonic()
             try:
-                delivery = send_slack_message(
-                    reservation["recipient"],
-                    reservation["message"],
-                )
+                if _is_item_expired(
+                    reservation["item"],
+                    _scheduler_now_utc(
+                        now,
+                        reservation.get(
+                            "expiry_timezone_name",
+                            reservation["timezone_name"],
+                        ),
+                    ),
+                    reservation.get(
+                        "expiry_timezone_name",
+                        reservation["timezone_name"],
+                    ),
+                ):
+                    delivery = {
+                        "success": False,
+                        "error": {
+                            "code": "item_expired",
+                            "detail": ITEM_EXPIRED_BEFORE_DELIVERY,
+                        },
+                        "provider_message_id": None,
+                        "channel": reservation["recipient"].get(
+                            "slack_channel"
+                        ),
+                    }
+                else:
+                    delivery = send_slack_message(
+                        reservation["recipient"],
+                        reservation["message"],
+                    )
             finally:
                 _log_stage_duration("Slack API delivery", delivery_started)
-            completed_at_utc = (
-                now_utc
-                if now is not None
-                else datetime.now(timezone.utc)
+            completed_at_utc = _scheduler_now_utc(
+                now,
+                reservation["timezone_name"],
             )
             completed_at = completed_at_utc.astimezone(
                 ZoneInfo(reservation["timezone_name"])
@@ -3240,6 +3404,7 @@ def _get_existing_email_reminder_statuses(cursor, due):
                 rl.scheduled_date,
                 rr.rule_code,
                 rl.status,
+                rl.error_message,
                 rl.retry_count,
                 (
                     SELECT COUNT(*)
@@ -3295,7 +3460,11 @@ def _filter_email_due_reminders(due, existing_reminders, timezone_name, now):
     return filtered_due
 
 
-def _get_email_retry_candidates(cursor):
+def _get_email_retry_candidates(
+    cursor,
+    now=None,
+    timezone_name="America/New_York",
+):
     cursor.execute(
         """
         SELECT
@@ -3368,6 +3537,11 @@ def _get_email_retry_candidates(cursor):
         [candidate["matched_recipient_id"] for candidate in candidates],
     )
     for candidate in candidates:
+        candidate["item_expired"] = _is_item_expired(
+            candidate,
+            _scheduler_now_utc(now, timezone_name),
+            timezone_name,
+        )
         candidate["current_email_addresses"] = addresses_by_recipient.get(
             candidate["matched_recipient_id"],
             [],
@@ -3391,6 +3565,8 @@ def _reserve_email_reminder(
     message_snapshot,
     reserved_at,
 ):
+    if _is_item_expired(item, reserved_at, timezone_name):
+        return None, "Reminder cancelled because the item expired before reservation."
     scheduled_condition = ""
     params = [item["item_record_id"], rule["id"], cycle_id]
     if _is_daily_rule(rule):
@@ -3401,6 +3577,7 @@ def _reserve_email_reminder(
         SELECT
             rl.id,
             rl.status,
+            rl.error_message,
             rl.retry_count,
             (
                 SELECT COUNT(*)
@@ -3421,6 +3598,7 @@ def _reserve_email_reminder(
     if existing is not None and not (
         existing["status"] in {"scheduled", "skipped"}
         and not int(existing["attempt_count"] or 0)
+        and not _is_terminal_skipped_reminder(existing)
     ):
         return None, (
             "A delivery attempt or reservation already exists for this "
@@ -3528,7 +3706,31 @@ def _reserve_email_reminder(
     }, None
 
 
-def _reserve_email_retry(cursor, candidate, run_id, reserved_at):
+def _reserve_email_retry(
+    cursor,
+    candidate,
+    run_id,
+    reserved_at,
+    *,
+    current_utc=None,
+    timezone_name=None,
+):
+    expiry_timezone = timezone_name or candidate.get(
+        "timezone_snapshot",
+        "America/New_York",
+    )
+    expiry_now = current_utc if current_utc is not None else reserved_at
+    if candidate.get("expiry_date") is not None and _is_item_expired(
+        candidate,
+        expiry_now,
+        expiry_timezone,
+    ):
+        _mark_email_retry_failed(
+            cursor,
+            candidate,
+            "Retry cancelled because the item expired before reservation.",
+        )
+        return None, "Retry cancelled because the item expired before reservation."
     attempt_number = int(candidate["retry_count"]) + 1
     cursor.execute(
         """
@@ -3699,6 +3901,7 @@ def _email_error_details(error):
         "delivery_outcome_unavailable": (
             "Brevo acceptance could not be confirmed; manual review is required."
         ),
+        "item_expired": ITEM_EXPIRED_BEFORE_DELIVERY,
         "configuration_error": "Email delivery configuration is invalid.",
         "recipient_email_missing": "A selected recipient email address is missing.",
         "recipient_email_invalid": "A selected recipient email address is invalid.",
@@ -4190,7 +4393,7 @@ def run_email_scheduler(
             else 0
         )
         retry_candidates = (
-            _get_email_retry_candidates(cursor)
+            _get_email_retry_candidates(cursor, local_now, timezone_name)
             if include_retries
             else []
         )
@@ -4199,6 +4402,7 @@ def run_email_scheduler(
             for candidate in retry_candidates
             if (
                 candidate["current_cycle_id"] != candidate["renewal_cycle_id"]
+                or candidate.get("item_expired", False)
                 or _is_retry_due(candidate, now_utc)
             )
         ]
@@ -4357,6 +4561,21 @@ def run_email_scheduler(
             )
             email_address = email_addresses[0]
             eligible_reminders += 1
+            if _is_item_expired(
+                item,
+                _scheduler_now_utc(now, timezone_name),
+                timezone_name,
+            ):
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": (
+                        "Reminder cancelled because the item expired before "
+                        "reservation."
+                    ),
+                })
+                continue
             reservation, skip_reason = _reserve_email_reminder(
                 cursor,
                 run_id=run_id,
@@ -4367,7 +4586,10 @@ def run_email_scheduler(
                 cycle_id=item.get("renewal_cycle_id"),
                 email_address=email_address,
                 message_snapshot=message_snapshot,
-                reserved_at=local_now_naive,
+                reserved_at=_scheduler_now_utc(
+                    now,
+                    timezone_name,
+                ).astimezone(zone).replace(tzinfo=None),
             )
             if skip_reason:
                 duplicate_skips += 1
@@ -4479,6 +4701,14 @@ def run_email_scheduler(
             }
             if _is_item_expired(candidate, local_now, timezone_name):
                 reason = "Retry cancelled because the item has expired."
+                _mark_email_retry_failed(cursor, candidate, reason)
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": reason,
+                })
+                continue
             elif _is_overdue_email_rule_on_expiry_date(
                 candidate,
                 {
@@ -4530,7 +4760,24 @@ def run_email_scheduler(
                 continue
 
             eligible_reminders += 1
-            reserved_at = now_utc.astimezone(
+            if _is_item_expired(
+                candidate,
+                _scheduler_now_utc(now, timezone_name),
+                timezone_name,
+            ):
+                reason = "Retry cancelled because the item expired before reservation."
+                _mark_email_retry_failed(cursor, candidate, reason)
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": reason,
+                })
+                continue
+            reserved_at = _scheduler_now_utc(
+                now,
+                candidate["timezone_snapshot"],
+            ).astimezone(
                 ZoneInfo(candidate["timezone_snapshot"])
             ).replace(tzinfo=None)
             retry_reservation, skip_reason = _reserve_email_retry(
@@ -4538,6 +4785,8 @@ def run_email_scheduler(
                 candidate,
                 run_id,
                 reserved_at,
+                current_utc=_scheduler_now_utc(now, timezone_name),
+                timezone_name=timezone_name,
             )
             if skip_reason:
                 duplicate_skips += 1
@@ -4555,6 +4804,7 @@ def run_email_scheduler(
                 "message_snapshot": candidate["message_snapshot"],
                 "message": message,
                 "timezone_name": candidate["timezone_snapshot"],
+                "expiry_timezone_name": timezone_name,
             })
 
         _log_stage_duration("Email reservation/claim", reservation_started)
@@ -4562,29 +4812,55 @@ def run_email_scheduler(
         connection.commit()
 
         for reservation in reservations:
-            started_at_utc = (
-                now_utc if now is not None else datetime.now(timezone.utc)
-            )
+            started_at_utc = _scheduler_now_utc(now, reservation["timezone_name"])
             attempted_at = started_at_utc.astimezone(
                 ZoneInfo(reservation["timezone_name"])
             ).replace(tzinfo=None)
             delivery_started = monotonic()
             try:
-                delivery = send_email_message(
-                    {
-                        "email_addresses": reservation["email_addresses"],
-                        "status": "active",
-                        "email_enabled": True,
-                        "company_id": reservation["item"]["company_id"],
-                    },
-                    reservation["message"]["subject"],
-                    reservation["message"]["text_body"],
-                    reservation["message"].get("html_body"),
-                )
+                if _is_item_expired(
+                    reservation["item"],
+                    _scheduler_now_utc(
+                        now,
+                        reservation.get(
+                            "expiry_timezone_name",
+                            reservation["timezone_name"],
+                        ),
+                    ),
+                    reservation.get(
+                        "expiry_timezone_name",
+                        reservation["timezone_name"],
+                    ),
+                ):
+                    delivery = {
+                        "success": False,
+                        "error": {
+                            "code": "item_expired",
+                            "detail": ITEM_EXPIRED_BEFORE_DELIVERY,
+                        },
+                        "provider_message_id": None,
+                        "channel": "email",
+                        "delivered_addresses": [],
+                        "failed_addresses": reservation["email_addresses"],
+                        "retryable_failed_addresses": [],
+                    }
+                else:
+                    delivery = send_email_message(
+                        {
+                            "email_addresses": reservation["email_addresses"],
+                            "status": "active",
+                            "email_enabled": True,
+                            "company_id": reservation["item"]["company_id"],
+                        },
+                        reservation["message"]["subject"],
+                        reservation["message"]["text_body"],
+                        reservation["message"].get("html_body"),
+                    )
             finally:
                 _log_stage_duration("Brevo API delivery", delivery_started)
-            completed_at_utc = (
-                now_utc if now is not None else datetime.now(timezone.utc)
+            completed_at_utc = _scheduler_now_utc(
+                now,
+                reservation["timezone_name"],
             )
             completed_at = completed_at_utc.astimezone(
                 ZoneInfo(reservation["timezone_name"])

@@ -198,7 +198,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             tzinfo=ZoneInfo("America/New_York"),
         )
         self.items, self.rules, self.templates, self.due = due_reminders(
-            expiry_date=datetime(2026, 12, 1, 9, 0),
+            expiry_date=datetime(2026, 12, 1, 9, 0, 1),
         )
         self.items[0].update({
             "email_recipient_id": 19,
@@ -354,7 +354,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "item_name": "Certificate",
             "company_id": 3,
             "company_name": "Example Company",
-            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "expiry_date": datetime(2026, 12, 1, 10, 0),
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
@@ -414,7 +414,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now.replace(tzinfo=None),
         )
 
-    def test_item_added_on_expiry_date_only_generates_expiry_day_rule(self):
+    def test_item_expired_before_current_time_generates_no_expiry_rule(self):
         zone = ZoneInfo("America/New_York")
         expiry = datetime(2026, 12, 11, 17, 48, 2)
         created_at = datetime(2026, 12, 11, 17, 48, 3, tzinfo=zone)
@@ -426,9 +426,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         )
 
         codes = [rule["rule_code"] for _, rule in due]
-        self.assertEqual(codes, ["EXPIRY_DAY"])
+        self.assertEqual(codes, [])
 
-    def test_expiry_date_only_sends_expiry_rule_in_manual_and_automatic_runs(self):
+    def test_expiry_datetime_blocks_delivery_at_the_expiry_in_both_runs(self):
         item = dict(self.items[0])
         item["expiry_date"] = datetime(2026, 12, 1, 9, 0)
         self.templates["email"]["subject"] = (
@@ -436,9 +436,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         )
         self.templates["email"]["body"] = "Reminder: {reminder_interval}"
         rules = self.reminder_rules()
-        expiry_rule = next(
-            rule for rule in rules if rule["rule_code"] == "EXPIRY_DAY"
-        )
         due = [
             (item, rule)
             for rule in rules
@@ -457,16 +454,12 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                     run_type=run_type,
                 )
 
-                self.assertEqual(result["successfulNotifications"], 1)
-                self.assertEqual(send.call_count, 1)
-                self.assertEqual(
-                    [record["reminder_rule_id"] for record in cursor.records_created],
-                    [expiry_rule["id"]],
-                )
-                self.assertEqual(
-                    send.call_args.args[1],
-                    "Subject: On Expiry Date",
-                )
+                if run_type == "automatic":
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result["successfulNotifications"], 0)
+                self.assertEqual(send.call_count, 0)
+                self.assertEqual(cursor.records_created, [])
 
     def test_item_added_one_day_before_expiry_generates_expiry_rule_not_daily(self):
         zone = ZoneInfo("America/New_York")
@@ -539,12 +532,12 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=now,
         )
 
-        self.assertEqual([rule["rule_code"] for _, rule in due], ["EXPIRY_DAY"])
+        self.assertEqual([rule["rule_code"] for _, rule in due], [])
         self.assertEqual(
             scheduler_model._scheduled_datetime(
-                due[0][0]["expiry_date"],
-                due[0][1]["interval_unit"],
-                due[0][1]["interval_value"],
+                datetime(2026, 3, 8, 3, 0, 0, 500000),
+                "days",
+                0,
             ),
             datetime(2026, 3, 8, 3, 0, 0, 500000),
         )
@@ -559,9 +552,15 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                         rule["interval_value"],
                     )
                 else:
-                    item["expiry_date"] = self.now.replace(
-                        tzinfo=None
-                    ) + timedelta(days=rule["interval_value"])
+                    item["expiry_date"] = (
+                        self.now.replace(tzinfo=None)
+                        + timedelta(days=rule["interval_value"])
+                        + (
+                            timedelta(seconds=1)
+                            if rule["interval_value"] == 0
+                            else timedelta(0)
+                        )
+                    )
                 item.update({
                     "email_recipient_id": 19,
                     "email_recipient_email": "recipient@example.com",
@@ -659,6 +658,38 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         )
         send.assert_called_once()
 
+    def test_expiry_between_reservation_and_provider_prevents_email_delivery(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=zone)
+        expiry = datetime(2026, 12, 1, 9, 0, 5)
+        item = dict(self.items[0])
+        item["expiry_date"] = expiry
+        calls = [0]
+
+        def clock(_now, _timezone_name):
+            calls[0] += 1
+            value = (
+                now.astimezone(timezone.utc)
+                if calls[0] <= 3
+                else (expiry.replace(tzinfo=zone).astimezone(timezone.utc)
+                      + timedelta(seconds=1))
+            )
+            return value
+
+        with patch.object(scheduler_model, "_scheduler_now_utc", side_effect=clock):
+            result, cursor, _connection, send = self.run_email_scheduler(
+                items=[item],
+                due=[(item, self.rules[0])],
+                now=now,
+            )
+
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(result["failedNotifications"], 1)
+        self.assertEqual(cursor.records_created[0]["status"], "failed")
+        self.assertIn("expired before provider delivery",
+                      cursor.records_created[0]["error_message"])
+        send.assert_not_called()
+
     def test_scheduler_sends_all_selected_company_email_addresses(self):
         item = dict(self.items[0])
         item["email_recipient_addresses"] = [
@@ -753,7 +784,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "item_name": "Certificate",
             "company_id": 3,
             "company_name": "Example Company",
-            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "expiry_date": datetime(2026, 12, 1, 10, 0),
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
@@ -1195,7 +1226,16 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         enabled_send.assert_called_once()
 
     def test_email_overdue_window_keeps_slack_grace_policy_separate(self):
-        item, rule = self.due[0]
+        item = dict(self.items[0])
+        item["expiry_date"] = self.now.replace(tzinfo=None) + timedelta(days=2)
+        rule = {
+            "id": 3,
+            "rule_code": "1_DAY",
+            "name": "1 Day Before",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        item["_scheduled_at"] = self.now.replace(tzinfo=None)
         due = [(item, rule)]
         zone = "America/New_York"
         window = timedelta(minutes=1440)
@@ -1232,7 +1272,19 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(missed_due, due)
 
     def test_email_catch_up_sends_reminder_overdue_by_hours(self):
+        item = dict(self.items[0])
+        item["expiry_date"] = self.now.replace(tzinfo=None) + timedelta(days=1)
+        item["_scheduled_at"] = self.now.replace(tzinfo=None)
+        rule = {
+            "id": 3,
+            "rule_code": "1_DAY",
+            "name": "1 Day Before",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
         result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
             now=self.now + timedelta(hours=6),
         )
 
@@ -1545,8 +1597,20 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             }],
         }
         self.items[0]["renewal_cycle_id"] = "current-cycle"
+        item = dict(self.items[0])
+        item["expiry_date"] = self.now.replace(tzinfo=None) + timedelta(days=1)
+        item["_scheduled_at"] = self.now.replace(tzinfo=None)
+        rule = {
+            "id": 3,
+            "rule_code": "1_DAY",
+            "name": "1 Day Before",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
 
         result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
             existing=existing,
             now=self.now + timedelta(hours=6),
         )
@@ -1866,7 +1930,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "item_name": "Certificate",
             "company_id": 3,
             "company_name": "NextGen Solutions Corporation",
-            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "expiry_date": datetime(2026, 12, 1, 10, 0),
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
@@ -1924,7 +1988,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "item_name": "Certificate",
             "company_id": 3,
             "company_name": "NextGen Solutions Corporation",
-            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "expiry_date": datetime(2026, 12, 1, 10, 0),
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
@@ -2009,6 +2073,51 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(existing["recipient_snapshot"], "abc@gmail.com")
 
+    def test_terminal_skipped_email_occurrence_cannot_be_reserved_again(self):
+        reason = (
+            "Skipped because its scheduled time was more than 1440 minutes "
+            "overdue, beyond the configured email catch-up window."
+        )
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "email",
+            "status": "skipped",
+            "error_message": reason,
+        }
+        cursor = EmailFakeCursor(existing=existing)
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "expiry_date": datetime(2026, 12, 25, 9, 0),
+        }
+        rule = {
+            "id": 3,
+            "rule_code": "1_MONTH",
+            "interval_unit": "months",
+            "interval_value": 1,
+        }
+
+        reservation, skip_reason = scheduler_model._reserve_email_reminder(
+            cursor,
+            run_id=77,
+            item=item,
+            rule=rule,
+            scheduled_at=datetime(2026, 11, 25, 9, 0),
+            timezone_name="America/New_York",
+            cycle_id="cycle-1",
+            email_address="recipient@example.com",
+            message_snapshot="{}",
+            reserved_at=datetime(2026, 12, 1, 9, 0),
+        )
+
+        self.assertIsNone(reservation)
+        self.assertIsNotNone(skip_reason)
+        self.assertEqual(existing["status"], "skipped")
+        self.assertEqual(cursor.attempt_records, [])
+
     def test_overdue_email_retry_is_skipped_when_item_expires_today(self):
         existing = {
             "id": 42,
@@ -2044,7 +2153,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "item_name": "Certificate",
             "company_id": 3,
             "company_name": "NextGen Solutions Corporation",
-            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "expiry_date": datetime(2026, 12, 1, 8, 0),
             "rule_name": "1 Day Before",
             "interval_unit": "days",
             "interval_value": 1,
@@ -2060,10 +2169,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             retry_candidates=[candidate],
         )
 
-        self.assertIn(
-            "overdue on the item expiry date",
-            result["skippedReminders"][0]["reason"],
-        )
+        self.assertIn("item has expired", result["skippedReminders"][0]["reason"])
         self.assertEqual(existing["status"], "failed")
         send.assert_not_called()
 
@@ -2153,7 +2259,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "item_name": "Certificate",
             "company_id": 3,
             "company_name": "NextGen Solutions Corporation",
-            "expiry_date": datetime(2026, 12, 1, 9, 0),
+            "expiry_date": datetime(2026, 12, 1, 10, 0),
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
