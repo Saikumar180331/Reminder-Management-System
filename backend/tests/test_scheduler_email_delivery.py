@@ -1240,21 +1240,253 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.records_created[0]["status"], "sent")
         send.assert_called_once()
 
-    def test_reminder_older_than_email_window_is_skipped_with_clear_reason(self):
+    def test_expired_item_does_not_receive_an_overdue_reminder(self):
         result, cursor, _connection, send = self.run_email_scheduler(
             now=self.now + timedelta(days=1, seconds=1),
         )
 
-        self.assertIn(
-            "1440 minutes overdue",
-            result["skippedReminders"][0]["reason"],
-        )
-        self.assertIn(
-            "catch-up window",
-            cursor.records_created[0]["error_message"],
-        )
-        self.assertFalse(cursor.attempt_records)
+        self.assertIsNone(result)
+        self.assertEqual(cursor.records_created, [])
         send.assert_not_called()
+
+    def test_friday_to_monday_recovery_includes_weekend_and_monday(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        due = []
+        friday = date(2026, 3, 6)
+        for offset in range(4):
+            scheduled = datetime.combine(
+                friday + timedelta(days=offset),
+                time(9, 0),
+            )
+            item = {
+                "item_record_id": 11,
+                "renewal_cycle_id": "cycle-1",
+                "_scheduled_at": scheduled,
+            }
+            due.append((item, rule))
+
+        monday = datetime(
+            2026, 3, 9, 9, 31, tzinfo=ZoneInfo("America/New_York")
+        )
+        friday_key = scheduler_model._reminder_status_key(*due[0])
+        existing = {
+            friday_key: {"status": "sent", "attempt_count": 1},
+        }
+        recovery_window = timedelta(days=5)
+        current, missed = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                due,
+                monday,
+                existing,
+                "America/New_York",
+                recovery_window,
+            )
+        )
+
+        self.assertEqual(
+            [scheduler_model._scheduled_datetime_for(item, rule).date()
+             for item, rule in current],
+            [date(2026, 3, 7), date(2026, 3, 8), date(2026, 3, 9)],
+        )
+        self.assertEqual(missed, [])
+        recovered = scheduler_model._recovery_reminder_keys(
+            current,
+            monday,
+            "America/New_York",
+            timedelta(minutes=1440),
+        )
+        self.assertEqual(
+            recovered,
+            {
+                scheduler_model._reminder_status_key(*current[0]),
+                scheduler_model._reminder_status_key(*current[1]),
+            },
+        )
+
+        for item, rule in current[:2]:
+            existing[scheduler_model._reminder_status_key(item, rule)] = {
+                "status": "sent",
+                "attempt_count": 1,
+            }
+        after_restart, _missed = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                due,
+                monday,
+                existing,
+                "America/New_York",
+                recovery_window,
+            )
+        )
+        self.assertEqual(after_restart, [current[2]])
+
+    def test_automatic_recovery_respects_the_configured_window(self):
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "_scheduled_at": datetime(2026, 12, 1, 9, 0),
+        }
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        current, missed = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                [(item, rule)],
+                datetime(
+                    2026, 12, 9, 9, 0,
+                    tzinfo=ZoneInfo("America/New_York"),
+                ),
+                {},
+                "America/New_York",
+                timedelta(days=2),
+            )
+        )
+
+        self.assertEqual(current, [])
+        self.assertEqual(missed, [(item, rule)])
+
+    def test_multi_day_recovery_for_each_weekday_through_thirty_days(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        monday = date(2027, 1, 4)
+        for weekday_offset in range(7):
+            resumed_date = monday + timedelta(days=weekday_offset)
+            for downtime_days in (2, 5, 7, 10, 30):
+                with self.subTest(
+                    weekday=resumed_date.strftime("%A"),
+                    downtime_days=downtime_days,
+                ):
+                    resumed_at = datetime.combine(
+                        resumed_date,
+                        time(9, 1),
+                        tzinfo=ZoneInfo("America/New_York"),
+                    )
+                    item = {
+                        "item_record_id": weekday_offset + 1,
+                        "renewal_cycle_id": "cycle-1",
+                        "_scheduled_at": datetime.combine(
+                            resumed_date - timedelta(days=downtime_days),
+                            time(9, 0),
+                        ),
+                    }
+                    configured_window = timedelta(
+                        days=downtime_days,
+                        minutes=2,
+                    )
+                    email_due, email_missed = (
+                        scheduler_model._partition_automatic_email_due_reminders(
+                            [(item, rule)],
+                            resumed_at,
+                            {},
+                            "America/New_York",
+                            configured_window,
+                        )
+                    )
+                    slack_due, slack_missed = (
+                        scheduler_model._partition_automatic_due_reminders(
+                            [(item, rule)],
+                            resumed_at,
+                            {},
+                            "America/New_York",
+                            configured_window,
+                        )
+                    )
+                    self.assertEqual(email_due, [(item, rule)])
+                    self.assertEqual(slack_due, [(item, rule)])
+                    self.assertEqual(email_missed, [])
+                    self.assertEqual(slack_missed, [])
+
+    def test_recovery_keeps_original_schedule_and_is_batched(self):
+        item = dict(
+            self.items[0],
+            expiry_date=datetime(2027, 1, 1, 9, 0),
+            _scheduled_at=datetime(2026, 12, 1, 9, 0),
+        )
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        due_at = datetime(
+            2026, 12, 4, 9, 1, tzinfo=ZoneInfo("America/New_York")
+        )
+
+        with patch.dict(
+            os.environ,
+            {"EMAIL_CATCH_UP_WINDOW_MINUTES": str(30 * 24 * 60)},
+        ):
+            result, cursor, _connection, send = self.run_email_scheduler(
+                items=[item],
+                due=[(item, rule)],
+                now=due_at,
+            )
+
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(result["recoveryCandidates"], 1)
+        self.assertEqual(result["recoveredNotifications"], 1)
+        self.assertEqual(cursor.records_created[0]["scheduled_date"], date(2026, 12, 1))
+        self.assertEqual(cursor.records_created[0]["scheduled_time"], time(9, 0))
+        self.assertEqual(
+            cursor.records_created[0]["timezone_snapshot"],
+            "America/New_York",
+        )
+        send.assert_called_once()
+
+    def test_automatic_delivery_reservations_are_batched(self):
+        items = []
+        due = []
+        rule = self.rules[0]
+        for item_id in range(101):
+            item = dict(
+                self.items[0],
+                item_record_id=1000 + item_id,
+                item_id=f"CERT-{item_id}",
+            )
+            items.append(item)
+            due.append((item, rule))
+
+        result, cursor, _connection, send = self.run_email_scheduler(
+            items=items,
+            due=due,
+        )
+
+        self.assertEqual(send.call_count, scheduler_model.MAX_AUTOMATIC_REMINDER_BATCH_SIZE)
+        self.assertEqual(len(cursor.records_created), scheduler_model.MAX_AUTOMATIC_REMINDER_BATCH_SIZE)
+        self.assertEqual(result["remindersFound"], 101)
+
+        persisted_statuses = {
+            scheduler_model._reminder_status_key(item, rule): {
+                "status": "sent",
+                "attempt_count": 1,
+            }
+            for item, rule in due[:scheduler_model.MAX_AUTOMATIC_REMINDER_BATCH_SIZE]
+        }
+        with patch.object(
+            scheduler_model,
+            "_get_existing_email_reminder_statuses",
+            return_value=persisted_statuses,
+        ):
+            next_result, next_cursor, _next_connection, next_send = (
+                self.run_email_scheduler(items=items, due=due)
+            )
+
+        self.assertEqual(next_send.call_count, 1)
+        self.assertEqual(len(next_cursor.records_created), 1)
+        self.assertEqual(next_cursor.records_created[0]["item_record_id"], 1100)
 
     def test_future_email_reminder_is_not_sent_early(self):
         result, _cursor, _connection, send = self.run_email_scheduler(

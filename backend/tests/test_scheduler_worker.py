@@ -219,12 +219,16 @@ class SchedulerWorkerTests(unittest.TestCase):
             run_type="automatic",
             include_new_due=True,
             include_retries=True,
+            item_offset=0,
+            item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
         )
         run_email.assert_called_once_with(
             None,
             run_type="automatic",
             include_new_due=True,
             include_retries=True,
+            item_offset=0,
+            item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
         )
 
     def test_enabled_worker_runs_without_admin_or_frontend_request(self):
@@ -264,6 +268,8 @@ class SchedulerWorkerTests(unittest.TestCase):
             "run_type": "automatic",
             "include_new_due": True,
             "include_retries": True,
+            "item_offset": 0,
+            "item_batch_size": scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
         }
         run_slack.assert_called_once_with(*expected_args, **expected_kwargs)
         run_email.assert_called_once_with(*expected_args, **expected_kwargs)
@@ -290,6 +296,8 @@ class SchedulerWorkerTests(unittest.TestCase):
             run_type="automatic",
             include_new_due=True,
             include_retries=True,
+            item_offset=0,
+            item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
         )
 
     def test_email_failure_does_not_prevent_slack_scheduler(self):
@@ -314,6 +322,51 @@ class SchedulerWorkerTests(unittest.TestCase):
             run_type="automatic",
             include_new_due=True,
             include_retries=True,
+            item_offset=0,
+            item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
+        )
+
+    def test_worker_repeats_full_batches_and_advances_item_pages(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        responses = [
+            {
+                "successfulNotifications": 100,
+                "failedNotifications": 0,
+                "retryScheduled": 0,
+                "skippedReminders": [],
+                "batchHasMoreWork": True,
+                "batchHasMoreItems": True,
+                "batchNextOffset": 100,
+            },
+            {
+                "successfulNotifications": 1,
+                "failedNotifications": 0,
+                "retryScheduled": 0,
+                "skippedReminders": [],
+                "batchHasMoreWork": False,
+                "batchHasMoreItems": True,
+                "batchNextOffset": 100,
+            },
+            {
+                "successfulNotifications": 0,
+                "failedNotifications": 0,
+                "retryScheduled": 0,
+                "skippedReminders": [],
+                "batchHasMoreWork": False,
+                "batchHasMoreItems": False,
+                "batchNextOffset": 100,
+            },
+        ]
+        with patch.object(
+            scheduler_worker,
+            "run_email_scheduler",
+            side_effect=responses,
+        ) as run_email:
+            worker._run_scheduler_batches(run_email, "email")
+
+        self.assertEqual(
+            [call.kwargs["item_offset"] for call in run_email.call_args_list],
+            [0, 0, 100],
         )
 
 

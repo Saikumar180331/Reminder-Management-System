@@ -662,6 +662,7 @@ def retry_reminder(
         "item_name": "Certificate",
         "company_id": 3,
         "company_name": "NextGen Solutions Corporation",
+        "expiry_date": datetime(2027, 1, 1, 9, 0),
         "employee_name": None,
         "rule_name": "On Expiry Date",
         "rule_enabled": rule_enabled,
@@ -860,6 +861,66 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(current_due, [])
         self.assertEqual(missed_due, due)
 
+    def test_friday_to_monday_recovery_keeps_daily_dates_and_avoids_delivered(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        due = []
+        friday = date(2026, 3, 6)
+        for offset in range(4):
+            item = {
+                "item_record_id": 11,
+                "renewal_cycle_id": "cycle-1",
+                "_scheduled_at": datetime.combine(
+                    friday + timedelta(days=offset),
+                    time(9, 0),
+                ),
+            }
+            due.append((item, rule))
+
+        monday = datetime(
+            2026, 3, 9, 9, 31, tzinfo=ZoneInfo("America/New_York")
+        )
+        already_sent = scheduler_model._reminder_status_key(*due[0])
+        existing = {
+            already_sent: {"status": "sent", "attempt_count": 1},
+        }
+        recovery_window = timedelta(days=5)
+        current, missed = scheduler_model._partition_automatic_due_reminders(
+            due,
+            monday,
+            existing,
+            "America/New_York",
+            recovery_window,
+        )
+
+        self.assertEqual(
+            [scheduler_model._scheduled_datetime_for(item, rule).date()
+             for item, rule in current],
+            [date(2026, 3, 7), date(2026, 3, 8), date(2026, 3, 9)],
+        )
+        self.assertEqual(missed, [])
+        self.assertEqual(
+            scheduler_model._recovery_reminder_keys(
+                current,
+                monday,
+                "America/New_York",
+                timedelta(minutes=1440),
+            ),
+            {
+                scheduler_model._reminder_status_key(*current[0]),
+                scheduler_model._reminder_status_key(*current[1]),
+            },
+        )
+        self.assertEqual(
+            [item["_scheduled_at"].hour for item, _rule in current],
+            [9, 9, 9],
+        )
+
     def test_slack_catch_up_setting_defaults_and_rejects_invalid_values(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SLACK_CATCH_UP_WINDOW_MINUTES", None)
@@ -909,7 +970,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(current, [(item, rule)])
         self.assertEqual(missed, [])
 
-    def test_automatic_scheduler_persists_overdue_skip_once(self):
+    def test_automatic_scheduler_does_not_send_after_expiry(self):
         now = datetime(
             2026, 12, 2, 10, 0, tzinfo=ZoneInfo("America/New_York")
         )
@@ -918,31 +979,22 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             now=now,
         )
 
-        self.assertIsNotNone(result)
-        self.assertIn(
-            "more than",
-            result["skippedReminders"][0]["reason"],
-        )
-        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertIsNone(result)
+        self.assertEqual(cursor.records_created, [])
         self.assertEqual(cursor.attempt_records, [])
-        self.assertEqual(len(cursor.run_records), 1)
+        self.assertEqual(cursor.run_records, [])
         send.assert_not_called()
 
         repeated_result, repeated_cursor, repeated_send = self.run_scheduler(
-            existing=cursor.records_created[0],
             run_type="automatic",
             now=now + timedelta(minutes=1),
         )
-        self.assertIsNotNone(repeated_result)
-        self.assertIn(
-            "more than",
-            repeated_result["skippedReminders"][0]["reason"],
-        )
+        self.assertIsNone(repeated_result)
         self.assertEqual(repeated_cursor.records_created, [])
         self.assertEqual(repeated_cursor.run_records, [])
         repeated_send.assert_not_called()
 
-    def test_automatic_scheduler_marks_existing_overdue_record_skipped(self):
+    def test_automatic_scheduler_does_not_reactivate_expired_record(self):
         existing = {
             "id": 42,
             "item_record_id": 11,
@@ -959,14 +1011,10 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             ),
         )
 
-        self.assertIsNotNone(result)
-        self.assertIn(
-            "more than",
-            result["skippedReminders"][0]["reason"],
-        )
-        self.assertEqual(existing["status"], "skipped")
+        self.assertIsNone(result)
+        self.assertEqual(existing["status"], "scheduled")
         self.assertEqual(cursor.records_created, [])
-        self.assertEqual(len(cursor.run_records), 1)
+        self.assertEqual(len(cursor.run_records), 0)
         self.assertEqual(cursor.attempt_records, [])
         send.assert_not_called()
 
@@ -1001,7 +1049,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 tzinfo=ZoneInfo("America/New_York"),
             ),
         )
-        self.assertIn("more than", repeated_result["skippedReminders"][0]["reason"])
+        self.assertIsNone(repeated_result)
         self.assertEqual(repeated_cursor.records_created, [])
         self.assertEqual(repeated_cursor.run_records, [])
         repeated_send.assert_not_called()
@@ -1032,7 +1080,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["successfulNotifications"], 0)
         send.assert_not_called()
 
-    def test_all_missed_activity_is_linked_to_scheduler_run_once(self):
+    def test_expired_item_does_not_create_missed_activity(self):
         result, cursor, send = self.run_scheduler(
             run_type="automatic",
             expiry_date=datetime(2026, 12, 1, 9, 0),
@@ -1046,15 +1094,9 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             ),
         )
 
-        self.assertEqual(len(cursor.run_records), 1)
-        self.assertEqual(len(cursor.activity_records), 1)
-        run = cursor.run_records[0]
-        activity = cursor.activity_records[0]
-        self.assertEqual(activity[5], str(run["id"]))
-        self.assertEqual(activity[8], run["id"])
-        self.assertEqual(run["status"], "completed")
-        self.assertEqual(result["successfulNotifications"], 0)
-        self.assertEqual(len(result["skippedReminders"]), 1)
+        self.assertIsNone(result)
+        self.assertEqual(len(cursor.run_records), 0)
+        self.assertEqual(len(cursor.activity_records), 0)
         send.assert_not_called()
 
     def test_ineligible_cycle_can_be_reevaluated_after_recipient_is_added(self):
@@ -1837,6 +1879,20 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertIn("r.company_id = i.company_id", retry_query)
         self.assertIn("r.item_record_id = i.id", retry_query)
         self.assertIn("successful_attempt.status in ('sent', 'delivered')", retry_query)
+
+    def test_due_item_discovery_uses_bounded_offset_pages(self):
+        cursor = QuerySequenceCursor([[], [], []])
+        scheduler_model._get_due_reminders(
+            cursor,
+            datetime(2026, 12, 1, 9, 0),
+            "America/New_York",
+            include_email_recipients=False,
+            item_offset=100,
+            item_batch_size=100,
+        )
+
+        self.assertIn("limit %s offset %s", cursor.queries[1])
+        self.assertIn("order by page.expiry_date desc, page.id", cursor.queries[1])
 
     def test_safe_processing_records_matched_recipient_without_sending(self):
         items, rules, templates, due = due_reminders(

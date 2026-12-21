@@ -51,6 +51,8 @@ def _record_activity_with_duration(*args, **kwargs):
 AUTOMATIC_DUE_GRACE_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS + 5
 DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES = 24 * 60
 DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES = 24 * 60
+MAX_AUTOMATIC_REMINDER_BATCH_SIZE = 100
+AUTOMATIC_ITEM_BATCH_SIZE = 100
 MISSED_AUTOMATIC_REMINDER_REASON = (
     "Skipped because its scheduled time was more than "
     f"{AUTOMATIC_DUE_GRACE_SECONDS} seconds overdue."
@@ -192,6 +194,9 @@ def _apply_configured_execution_time(due, timezone_name, execution_time):
         configured_item = dict(item)
         configured_item["_scheduled_at"] = scheduled_at
         configured_due.append((configured_item, rule))
+    configured_due.sort(
+        key=lambda pair: _scheduled_datetime_for(*pair)
+    )
     return configured_due
 
 
@@ -296,6 +301,23 @@ def _is_overdue_email_rule_on_expiry_date(item, rule, now):
     return expiry_date == current_date and not _is_expiry_day_rule(rule)
 
 
+def _is_item_expired(item, now, timezone_name):
+    zone = ZoneInfo(timezone_name)
+    expiry = as_local_datetime(item["expiry_date"])
+    current = as_local_datetime(now)
+    expiry_date = (
+        expiry.astimezone(zone).date()
+        if expiry.tzinfo is not None
+        else expiry.date()
+    )
+    current_date = (
+        current.astimezone(zone).date()
+        if current.tzinfo is not None
+        else current.date()
+    )
+    return expiry_date < current_date
+
+
 def _database_boolean(value, field):
     if isinstance(value, bool):
         return value
@@ -362,6 +384,22 @@ def _email_overdue_skip_reason(window_minutes):
         f"{window_minutes} minutes overdue, beyond the configured email "
         "catch-up window."
     )
+
+
+def _recovery_reminder_keys(due, now, timezone_name, catch_up_window):
+    zone = ZoneInfo(timezone_name)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=zone)
+    now_utc = now.astimezone(timezone.utc)
+    recovery_cutoff_utc = now_utc - catch_up_window
+    recovered = set()
+    for item, rule in due:
+        scheduled_at = _scheduled_datetime_for(item, rule)
+        if scheduled_at.tzinfo is None:
+            scheduled_at = scheduled_at.replace(tzinfo=zone)
+        if scheduled_at.astimezone(timezone.utc) < recovery_cutoff_utc:
+            recovered.add(_reminder_status_key(item, rule))
+    return recovered
 
 
 def _as_time(value):
@@ -1016,6 +1054,8 @@ def _get_due_reminders(
     timezone_name,
     *,
     include_email_recipients=True,
+    item_offset=None,
+    item_batch_size=None,
 ):
     now = as_local_datetime(now)
     cursor.execute(
@@ -1028,8 +1068,28 @@ def _get_due_reminders(
     )
     rules = cursor.fetchall() or []
     expiry_horizon = _max_expiry_datetime(now, rules)
-    cursor.execute(
+    item_query_values = []
+    item_page_join = ""
+    earliest_expiry = None
+    if item_batch_size is not None:
+        earliest_expiry = datetime.combine(now.date(), time.min)
+        item_page_join = """
+            JOIN (
+                SELECT page.id
+                FROM items AS page
+                WHERE page.expiry_date <= %s
+                    AND page.expiry_date >= %s
+                ORDER BY page.expiry_date DESC, page.id
+                LIMIT %s OFFSET %s
+            ) AS recovery_page ON recovery_page.id = i.id
         """
+        item_query_values.extend([
+            expiry_horizon,
+            earliest_expiry,
+            item_batch_size,
+            item_offset or 0,
+        ])
+    item_query = """
         SELECT
             i.id AS item_record_id,
             i.item_id,
@@ -1053,6 +1113,7 @@ def _get_due_reminders(
             COALESCE(slack_employee.name, e.name) AS slack_employee_name,
             i.renewal_cycle_id
         FROM items AS i
+        {item_page_join}
         LEFT JOIN employees AS e ON e.id = i.employee_id
         LEFT JOIN recipients AS r ON r.employee_id = e.id
         LEFT JOIN (
@@ -1078,10 +1139,13 @@ def _get_due_reminders(
         LEFT JOIN employees AS slack_employee ON slack_employee.id = sr.employee_id
         LEFT JOIN companies AS c ON c.id = i.company_id
         WHERE i.expiry_date <= %s
-        ORDER BY i.expiry_date, i.id
-        """,
-        (expiry_horizon,),
-    )
+    """.format(item_page_join=item_page_join)
+    item_query_values.append(expiry_horizon)
+    if item_batch_size is not None:
+        item_query += " AND i.expiry_date >= %s"
+        item_query_values.append(earliest_expiry)
+    item_query += " ORDER BY i.expiry_date DESC, i.id"
+    cursor.execute(item_query, tuple(item_query_values))
     items = cursor.fetchall() or []
     if include_email_recipients:
         _attach_email_recipients(cursor, items)
@@ -1105,6 +1169,18 @@ def _get_due_reminders(
 
     due = _expand_due_reminders(items, rules, now)
     return items, rules, templates, due
+
+
+def _scheduler_batch_progress(items, item_offset, item_batch_size, reservations=0):
+    if item_batch_size is None:
+        return {}
+    item_ids = {item["item_record_id"] for item in items}
+    return {
+        "batchItemsScanned": len(item_ids),
+        "batchNextOffset": (item_offset or 0) + len(item_ids),
+        "batchHasMoreItems": len(item_ids) == item_batch_size,
+        "batchHasMoreWork": reservations >= MAX_AUTOMATIC_REMINDER_BATCH_SIZE,
+    }
 
 
 def _get_existing_slack_reminder_statuses(cursor, due):
@@ -1889,6 +1965,7 @@ def _get_slack_retry_candidates(cursor):
             i.item_id,
             i.item_name,
             i.company_id,
+            i.expiry_date,
             c.company_name,
             e.name AS employee_name,
             rr.name AS rule_name,
@@ -1929,9 +2006,10 @@ def _get_slack_retry_candidates(cursor):
                     AND successful_attempt.status IN ('sent', 'delivered')
             )
         ORDER BY latest.attempted_at, rl.id
+        LIMIT %s
         FOR UPDATE
         """,
-        (SLACK_MAX_ATTEMPTS,),
+        (SLACK_MAX_ATTEMPTS, MAX_AUTOMATIC_REMINDER_BATCH_SIZE),
     )
     candidates = cursor.fetchall()
     for candidate in candidates:
@@ -2179,8 +2257,10 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             AND rl.status = 'pending'
             AND latest.status = 'pending'
         ORDER BY latest.attempted_at, rl.id
+        LIMIT %s
         FOR UPDATE
-        """
+        """,
+        (MAX_AUTOMATIC_REMINDER_BATCH_SIZE,),
     )
     stale_reminders = cursor.fetchall()
     recovered_by_run = {}
@@ -2401,6 +2481,8 @@ def run_slack_scheduler(
     run_type="manual",
     include_new_due=True,
     include_retries=True,
+    item_offset=0,
+    item_batch_size=None,
 ):
     if run_type not in {"manual", "automatic"}:
         raise ValueError("run_type must be 'manual' or 'automatic'.")
@@ -2452,6 +2534,8 @@ def run_slack_scheduler(
             local_now_naive,
             timezone_name,
             include_email_recipients=False,
+            item_offset=item_offset,
+            item_batch_size=item_batch_size,
         )
         _log_stage_duration("Slack due loading", due_loading_started)
         filtering_started = monotonic()
@@ -2460,9 +2544,16 @@ def run_slack_scheduler(
             timezone_name,
             settings.get("execution_time"),
         )
+        due = [
+            (item, rule)
+            for item, rule in due
+            if not _is_item_expired(item, local_now, timezone_name)
+        ]
         missed_due = []
         existing_cycles = {}
         slack_catch_up_window_minutes = None
+        slack_recovery_window_minutes = None
+        recovery_reminder_keys = set()
 
         if run_type == "automatic":
             if (
@@ -2477,15 +2568,26 @@ def run_slack_scheduler(
                 due,
             )
             slack_catch_up_window_minutes = _slack_catch_up_window_minutes()
+            recovery_window = timedelta(minutes=slack_catch_up_window_minutes)
+            slack_recovery_window_minutes = int(
+                recovery_window.total_seconds() // 60
+            )
             due, missed_due = _partition_automatic_due_reminders(
                 due,
                 local_now_naive,
                 existing_cycles,
                 timezone_name,
-                timedelta(minutes=slack_catch_up_window_minutes),
+                recovery_window,
+            )
+            recovery_reminder_keys = _recovery_reminder_keys(
+                due,
+                local_now,
+                timezone_name,
+                timedelta(minutes=DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES),
             )
             if not include_new_due:
                 due = []
+                recovery_reminder_keys = set()
 
         recovered_pending = (
             _recover_stale_pending_reminders(cursor, now_utc)
@@ -2521,7 +2623,7 @@ def run_slack_scheduler(
                 item,
                 rule,
                 _slack_overdue_skip_reason(
-                    slack_catch_up_window_minutes
+                    slack_recovery_window_minutes
                 ),
             )
             for item, rule in missed_due
@@ -2548,6 +2650,12 @@ def run_slack_scheduler(
         ):
             if not skip_candidates:
                 connection.rollback()
+                if item_batch_size is not None:
+                    return _scheduler_batch_progress(
+                        items,
+                        item_offset,
+                        item_batch_size,
+                    )
                 return None
 
             needs_skip_records = any(
@@ -2589,6 +2697,8 @@ def run_slack_scheduler(
                     "successfulNotifications": 0,
                     "failedNotifications": 0,
                     "recoveredPending": 0,
+                    "recoveryCandidates": len(recovery_reminder_keys),
+                    "recoveredNotifications": 0,
                     "retryScheduled": 0,
                     "skippedDuplicates": 0,
                     "skippedReminders": skipped_reminders,
@@ -2599,6 +2709,11 @@ def run_slack_scheduler(
                         "No Slack messages were sent. "
                         f"{len(skipped_reminders)} reminders were not eligible "
                         "for processing."
+                    ),
+                    **_scheduler_batch_progress(
+                        items,
+                        item_offset,
+                        item_batch_size,
                     ),
                 }
 
@@ -2635,14 +2750,15 @@ def run_slack_scheduler(
         slack_succeeded = 0
         slack_failed = recovered_pending
         retry_scheduled = 0
+        recovered_notifications = 0
         skipped_reminders = []
         reservations = []
         reservation_started = monotonic()
 
         for item, rule in missed_due:
             reason = _slack_overdue_skip_reason(
-                slack_catch_up_window_minutes
-                if slack_catch_up_window_minutes is not None
+                slack_recovery_window_minutes
+                if slack_recovery_window_minutes is not None
                 else DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES
             )
             scheduled_at = _scheduled_datetime_for(item, rule)
@@ -2692,6 +2808,11 @@ def run_slack_scheduler(
             )
         else:
             for item, rule in due:
+                if (
+                    run_type == "automatic"
+                    and len(reservations) >= MAX_AUTOMATIC_REMINDER_BATCH_SIZE
+                ):
+                    break
                 reason = _slack_ineligibility_reason(
                     item,
                     slack_template,
@@ -2773,6 +2894,11 @@ def run_slack_scheduler(
                 })
 
             for candidate in due_retries:
+                if (
+                    run_type == "automatic"
+                    and len(reservations) >= MAX_AUTOMATIC_REMINDER_BATCH_SIZE
+                ):
+                    break
                 item = {
                     "item_record_id": candidate["item_record_id"],
                     "item_id": candidate["item_id"],
@@ -2786,7 +2912,9 @@ def run_slack_scheduler(
                     "id": candidate["reminder_rule_id"],
                     "name": candidate["rule_name"],
                 }
-                if candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
+                if _is_item_expired(candidate, local_now, timezone_name):
+                    reason = "Retry cancelled because the item has expired."
+                elif candidate["current_cycle_id"] != candidate["renewal_cycle_id"]:
                     reason = "Retry cancelled because the item renewal cycle changed."
                     cursor.execute(
                         """
@@ -2945,6 +3073,11 @@ def run_slack_scheduler(
             )
             if status == "sent":
                 slack_succeeded += 1
+                if _reminder_status_key(
+                    reservation["item"],
+                    reservation["rule"],
+                ) in recovery_reminder_keys:
+                    recovered_notifications += 1
             else:
                 slack_failed += 1
                 if retry_was_scheduled:
@@ -3021,6 +3154,8 @@ def run_slack_scheduler(
                 "sent": slack_succeeded,
                 "failed": slack_failed,
                 "recovered_pending": recovered_pending,
+                "recovery_candidates": len(recovery_reminder_keys),
+                "recovered_notifications": recovered_notifications,
                 "retry_scheduled": retry_scheduled,
                 "skipped": len(skipped_reminders),
                 "duplicate_skips": duplicate_skips,
@@ -3029,6 +3164,7 @@ def run_slack_scheduler(
                     if slack_catch_up_window_minutes is not None
                     else DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES
                 ),
+                "recovery_window_minutes": slack_recovery_window_minutes,
                 "skipped_reasons": [
                     reminder["reason"]
                     for reminder in skipped_reminders
@@ -3058,6 +3194,8 @@ def run_slack_scheduler(
             "successfulNotifications": slack_succeeded,
             "failedNotifications": slack_failed,
             "recoveredPending": recovered_pending,
+            "recoveryCandidates": len(recovery_reminder_keys),
+            "recoveredNotifications": recovered_notifications,
             "retryScheduled": retry_scheduled,
             "skippedDuplicates": duplicate_skips,
             "skippedReminders": skipped_reminders,
@@ -3068,6 +3206,12 @@ def run_slack_scheduler(
                 f"Slack run completed: {slack_succeeded} sent, "
                 f"{slack_failed} failed ({retry_scheduled} retry scheduled), "
                 f"{len(skipped_reminders)} skipped."
+            ),
+            **_scheduler_batch_progress(
+                items,
+                item_offset,
+                item_batch_size,
+                len(reservations),
             ),
         }
     except Exception:
@@ -3134,6 +3278,8 @@ def _get_existing_email_reminder_statuses(cursor, due):
 def _filter_email_due_reminders(due, existing_reminders, timezone_name, now):
     filtered_due = []
     for item, rule in due:
+        if _is_item_expired(item, now, timezone_name):
+            continue
         if _is_overdue_email_rule_on_expiry_date(item, rule, now):
             continue
         cycle_key = _reminder_status_key(item, rule)
@@ -3211,9 +3357,10 @@ def _get_email_retry_candidates(cursor):
                     AND successful_attempt.status IN ('sent', 'delivered')
             )
         ORDER BY latest.attempted_at, rl.id
+        LIMIT %s
         FOR UPDATE
         """,
-        (EMAIL_MAX_ATTEMPTS,),
+        (EMAIL_MAX_ATTEMPTS, MAX_AUTOMATIC_REMINDER_BATCH_SIZE),
     )
     candidates = cursor.fetchall()
     addresses_by_recipient = _load_active_company_email_addresses(
@@ -3452,8 +3599,10 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
             AND rl.status = 'pending'
             AND latest.status = 'pending'
         ORDER BY latest.attempted_at, rl.id
+        LIMIT %s
         FOR UPDATE
-        """
+        """,
+        (MAX_AUTOMATIC_REMINDER_BATCH_SIZE,),
     )
     stale_reminders = cursor.fetchall()
     recovered_by_run = {}
@@ -3912,6 +4061,8 @@ def run_email_scheduler(
     run_type="automatic",
     include_new_due=True,
     include_retries=True,
+    item_offset=0,
+    item_batch_size=None,
 ):
     if run_type not in {"manual", "automatic"}:
         raise ValueError("run_type must be 'manual' or 'automatic'.")
@@ -3979,6 +4130,8 @@ def run_email_scheduler(
             cursor,
             local_now_naive,
             timezone_name,
+            item_offset=item_offset,
+            item_batch_size=item_batch_size,
         )
         _log_stage_duration("Email due loading", due_loading_started)
         filtering_started = monotonic()
@@ -4006,17 +4159,30 @@ def run_email_scheduler(
         )
         missed_due = []
         email_catch_up_window_minutes = None
+        email_recovery_window_minutes = None
+        recovery_reminder_keys = set()
         if run_type == "automatic":
             email_catch_up_window_minutes = _email_catch_up_window_minutes()
+            recovery_window = timedelta(minutes=email_catch_up_window_minutes)
+            email_recovery_window_minutes = int(
+                recovery_window.total_seconds() // 60
+            )
             due, missed_due = _partition_automatic_email_due_reminders(
                 due,
                 local_now,
                 existing_cycles,
                 timezone_name,
-                timedelta(minutes=email_catch_up_window_minutes),
+                recovery_window,
+            )
+            recovery_reminder_keys = _recovery_reminder_keys(
+                due,
+                local_now,
+                timezone_name,
+                timedelta(minutes=DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES),
             )
             if not include_new_due:
                 due = []
+                recovery_reminder_keys = set()
 
         recovered_pending = (
             _recover_stale_pending_email_reminders(cursor, now_utc)
@@ -4054,7 +4220,7 @@ def run_email_scheduler(
             (
                 item,
                 rule,
-                _email_overdue_skip_reason(email_catch_up_window_minutes),
+                _email_overdue_skip_reason(email_recovery_window_minutes),
             )
             for item, rule in missed_due
         ] + (
@@ -4074,6 +4240,12 @@ def run_email_scheduler(
             )
             if not needs_skip_records:
                 connection.rollback()
+                if item_batch_size is not None:
+                    return _scheduler_batch_progress(
+                        items,
+                        item_offset,
+                        item_batch_size,
+                    )
                 return None
 
         cursor.execute(
@@ -4100,6 +4272,7 @@ def run_email_scheduler(
         email_succeeded = 0
         email_failed = recovered_pending
         retry_scheduled = 0
+        recovered_notifications = 0
         skipped_reminders = []
         reservations = []
         reservation_started = monotonic()
@@ -4127,6 +4300,11 @@ def run_email_scheduler(
                 duplicate_skips += 1
 
         for item, rule in due:
+            if (
+                run_type == "automatic"
+                and len(reservations) >= MAX_AUTOMATIC_REMINDER_BATCH_SIZE
+            ):
+                break
             if paused_reason:
                 continue
             reason = _email_ineligibility_reason(
@@ -4217,6 +4395,11 @@ def run_email_scheduler(
             })
 
         for candidate in due_retries:
+            if (
+                run_type == "automatic"
+                and len(reservations) >= MAX_AUTOMATIC_REMINDER_BATCH_SIZE
+            ):
+                break
             if paused_reason:
                 skipped_reminders.append({
                     "itemId": candidate["item_record_id"],
@@ -4294,7 +4477,9 @@ def run_email_scheduler(
                 "id": candidate["reminder_rule_id"],
                 "name": candidate["rule_name"],
             }
-            if _is_overdue_email_rule_on_expiry_date(
+            if _is_item_expired(candidate, local_now, timezone_name):
+                reason = "Retry cancelled because the item has expired."
+            elif _is_overdue_email_rule_on_expiry_date(
                 candidate,
                 {
                     "interval_unit": candidate["interval_unit"],
@@ -4415,6 +4600,11 @@ def run_email_scheduler(
             )
             if status == "sent":
                 email_succeeded += 1
+                if _reminder_status_key(
+                    reservation["item"],
+                    reservation["rule"],
+                ) in recovery_reminder_keys:
+                    recovered_notifications += 1
             else:
                 email_failed += 1
                 if retry_was_scheduled:
@@ -4484,11 +4674,14 @@ def run_email_scheduler(
                 "sent": email_succeeded,
                 "failed": email_failed,
                 "recovered_pending": recovered_pending,
+                "recovery_candidates": len(recovery_reminder_keys),
+                "recovered_notifications": recovered_notifications,
                 "retry_scheduled": retry_scheduled,
                 "skipped": len(skipped_reminders),
                 "duplicate_skips": duplicate_skips,
                 "application_email_enabled": application_email_enabled,
                 "catch_up_window_minutes": email_catch_up_window_minutes,
+                "recovery_window_minutes": email_recovery_window_minutes,
                 "skipped_reasons": [
                     reminder["reason"]
                     for reminder in skipped_reminders
@@ -4514,6 +4707,8 @@ def run_email_scheduler(
             "successfulNotifications": email_succeeded,
             "failedNotifications": email_failed,
             "recoveredPending": recovered_pending,
+            "recoveryCandidates": len(recovery_reminder_keys),
+            "recoveredNotifications": recovered_notifications,
             "retryScheduled": retry_scheduled,
             "skippedDuplicates": duplicate_skips,
             "skippedReminders": skipped_reminders,
@@ -4524,6 +4719,12 @@ def run_email_scheduler(
                 f"Email run completed: {email_succeeded} sent, "
                 f"{email_failed} failed ({retry_scheduled} retry scheduled), "
                 f"{len(skipped_reminders)} skipped."
+            ),
+            **_scheduler_batch_progress(
+                items,
+                item_offset,
+                item_batch_size,
+                len(reservations),
             ),
         }
     except Exception:

@@ -10,6 +10,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from database import get_db_connection
 from models.scheduler_model import (
+    AUTOMATIC_ITEM_BATCH_SIZE,
     SCHEDULER_POLL_INTERVAL_SECONDS,
     SlackDeliveryDisabledError,
     run_email_scheduler,
@@ -127,21 +128,10 @@ class SchedulerWorker:
         with self.app.app_context():
             slack_started = time.monotonic()
             try:
-                result = run_slack_scheduler(
-                    None,
-                    run_type="automatic",
-                    include_new_due=True,
-                    include_retries=True,
+                self._run_scheduler_batches(
+                    run_slack_scheduler,
+                    "Slack",
                 )
-                if result is not None:
-                    self.app.logger.info(
-                        "Automatic Slack run completed: %s sent, %s failed, "
-                        "%s retry scheduled, %s skipped.",
-                        result["successfulNotifications"],
-                        result["failedNotifications"],
-                        result["retryScheduled"],
-                        len(result["skippedReminders"]),
-                    )
             except SlackDeliveryDisabledError:
                 self.app.logger.info(
                     "Automatic Slack delivery is disabled; continuing with email."
@@ -156,21 +146,10 @@ class SchedulerWorker:
 
             email_started = time.monotonic()
             try:
-                result = run_email_scheduler(
-                    None,
-                    run_type="automatic",
-                    include_new_due=True,
-                    include_retries=True,
+                self._run_scheduler_batches(
+                    run_email_scheduler,
+                    "email",
                 )
-                if result is not None:
-                    self.app.logger.info(
-                        "Automatic email run completed: %s sent, %s failed, "
-                        "%s retry scheduled, %s skipped.",
-                        result["successfulNotifications"],
-                        result["failedNotifications"],
-                        result["retryScheduled"],
-                        len(result["skippedReminders"]),
-                    )
             except Exception:
                 self.app.logger.exception("Automatic email delivery run failed.")
             finally:
@@ -178,6 +157,38 @@ class SchedulerWorker:
                     "Automatic email stage duration_ms=%d.",
                     int((time.monotonic() - email_started) * 1000),
                 )
+
+    def _run_scheduler_batches(self, run_scheduler, channel):
+        item_offset = 0
+        while not self.stop_event.is_set():
+            result = run_scheduler(
+                None,
+                run_type="automatic",
+                include_new_due=True,
+                include_retries=True,
+                item_offset=item_offset,
+                item_batch_size=AUTOMATIC_ITEM_BATCH_SIZE,
+            )
+            if result is None:
+                return
+
+            self.app.logger.info(
+                "Automatic %s run completed: %s sent "
+                "(%s recovered from %s candidates), %s failed, "
+                "%s retry scheduled, %s skipped.",
+                channel,
+                result["successfulNotifications"],
+                result.get("recoveredNotifications", 0),
+                result.get("recoveryCandidates", 0),
+                result["failedNotifications"],
+                result["retryScheduled"],
+                len(result["skippedReminders"]),
+            )
+            if result.get("batchHasMoreWork"):
+                continue
+            if not result.get("batchHasMoreItems"):
+                return
+            item_offset = result["batchNextOffset"]
 
 
 def start_background_scheduler(app):
