@@ -16,7 +16,8 @@ const STATUS_LABELS = {
   sent: "Sent",
   delivered: "Delivered",
   failed: "Failed",
-  retrying: "Retrying"
+  retrying: "Retrying",
+  skipped: "Skipped"
 };
 
 function formatStatus(record) {
@@ -67,10 +68,7 @@ function ReminderLog() {
 
   useEffect(() => {
     getReminderLogFilters()
-      .then(options => setFilterOptions({
-        ...options,
-        statuses: options.statuses.filter(option => option !== "skipped")
-      }))
+      .then(setFilterOptions)
       .catch(requestError => {
         setError(requestError.message || "Unable to load Reminder Log filters.");
       })
@@ -89,14 +87,13 @@ function ReminderLog() {
       expiry_date_from: expiryFrom,
       expiry_date_to: expiryTo,
       page,
-      page_size: PAGE_SIZE,
-      exclude_skipped: true
+      page_size: PAGE_SIZE
     })
       .then(result => {
         if (listRequest.current !== requestId) {
           return;
         }
-        setRecords(result.records.filter(record => record.status !== "skipped"));
+        setRecords(result.records);
         setPageInfo({ total: result.total, totalPages: result.totalPages });
         setError("");
       })
