@@ -240,7 +240,10 @@ def upcoming_reminder_detail(item_record_id, rule_code):
 @admin_required
 def run_scheduler():
     try:
-        execution = run_safe_scheduler(session["admin_id"])
+        execution = run_safe_scheduler(
+            session["admin_id"],
+            startup_at=current_app.config.get("SCHEDULER_STARTUP_AT_UTC"),
+        )
         return jsonify({
             "success": True,
             "message": execution["message"],
@@ -269,7 +272,10 @@ def run_slack_reminders():
             "message": "Explicit confirmation is required to send Slack reminders.",
         }), 400
     try:
-        execution = run_slack_scheduler(session["admin_id"])
+        execution = run_slack_scheduler(
+            session["admin_id"],
+            startup_at=current_app.config.get("SCHEDULER_STARTUP_AT_UTC"),
+        )
         return jsonify({
             "success": True,
             "message": execution["message"],

@@ -278,6 +278,25 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
         ))
 
+    def test_startup_eligibility_compares_instants_across_dst(self):
+        startup_at = datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
+
+        self.assertTrue(scheduler_model._is_scheduled_before_startup(
+            datetime(2026, 3, 8, 1, 59),
+            startup_at,
+            "America/New_York",
+        ))
+        self.assertFalse(scheduler_model._is_scheduled_before_startup(
+            datetime(2026, 3, 8, 3, 0),
+            startup_at,
+            "America/New_York",
+        ))
+        self.assertFalse(scheduler_model._is_scheduled_before_startup(
+            startup_at,
+            startup_at,
+            "America/New_York",
+        ))
+
     def test_schedule_change_eligibility_compares_dst_instants(self):
         zone = ZoneInfo("America/New_York")
         changed_at = datetime(
@@ -326,6 +345,38 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertIn(
             "before the item was created",
             cursor.records_created[0]["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_prestartup_due_email_is_permanently_skipped(self):
+        zone = ZoneInfo("America/New_York")
+        startup_at = datetime(2026, 12, 1, 9, 0, 1, tzinfo=zone)
+        result, cursor, _connection, send = self.run_email_scheduler(
+            now=datetime(2026, 12, 1, 9, 0, tzinfo=zone),
+            startup_at=startup_at,
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(
+            cursor.records_created[0]["error_message"],
+            scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_prestartup_email_retry_is_not_reactivated(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, _connection, send, existing = self.run_email_retry(
+            ["recipient@example.com"],
+            ["recipient@example.com"],
+            startup_at=datetime(2026, 12, 1, 9, 0, 1, tzinfo=zone),
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertEqual(
+            existing["error_message"],
+            scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
         )
         self.assertEqual(result["successfulNotifications"], 0)
         send.assert_not_called()
@@ -538,6 +589,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         latest_item_state=None,
         item_offset=0,
         item_batch_size=None,
+        startup_at=None,
     ):
         cursor = EmailFakeCursor(
             app_email_enabled=app_email_enabled,
@@ -612,6 +664,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 run_type=run_type,
                 item_offset=item_offset,
                 item_batch_size=item_batch_size,
+                startup_at=startup_at,
             )
         self.assertEqual(
             due_query.call_args.kwargs["execution_time"],
@@ -687,6 +740,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         created_at_timestamp=None,
         expiry_schedule_changed_timestamp=None,
         latest_item_state=None,
+        startup_at=None,
     ):
         existing = {
             "id": 42,
@@ -741,6 +795,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             retry_candidates=[candidate],
             send_result=send_result,
             latest_item_state=latest_item_state,
+            startup_at=startup_at,
         ) + (existing,)
 
     @staticmethod
@@ -2696,7 +2751,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         send.assert_not_called()
 
     def test_stale_pending_email_is_marked_failed_without_redelivery(self):
-        cursor = EmailFakeCursor(stale_pending=[{
+        pending = {
             "reminder_log_id": 42,
             "scheduler_run_id": 77,
             "item_record_id": 11,
@@ -2708,8 +2763,11 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "attempt_id": 920,
             "attempt_number": 1,
             "attempted_at": datetime(2026, 12, 1, 8, 50),
+            "scheduled_date": date(2026, 12, 1),
+            "scheduled_time": time(9, 0),
             "retry_count": 0,
-        }])
+        }
+        cursor = EmailFakeCursor(stale_pending=[pending])
         cursor.attempt_records = [{
             "id": 920,
             "reminder_log_id": 42,
@@ -2725,6 +2783,48 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(recovered, 1)
         self.assertEqual(cursor.attempt_records[0]["status"], "failed")
         self.assertEqual(cursor.run_records[0]["status"], "failed")
+
+    def test_prestartup_pending_email_is_skipped_during_recovery(self):
+        pending = {
+            "reminder_log_id": 42,
+            "scheduler_run_id": 77,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "timezone_snapshot": "America/New_York",
+            "run_timezone_snapshot": "America/New_York",
+            "run_status": "running",
+            "attempt_id": 920,
+            "attempt_number": 1,
+            "attempted_at": datetime(2026, 12, 1, 8, 50),
+            "scheduled_date": date(2026, 12, 1),
+            "scheduled_time": time(8, 0),
+            "retry_count": 0,
+        }
+        cursor = EmailFakeCursor(stale_pending=[pending])
+        cursor.attempt_records = [{
+            "id": 920,
+            "reminder_log_id": 42,
+            "attempt_number": 1,
+            "status": "pending",
+        }]
+
+        recovered = scheduler_model._recover_stale_pending_email_reminders(
+            cursor,
+            datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc),
+            startup_at=datetime(
+                2026, 12, 1, 9, 0, tzinfo=ZoneInfo("America/New_York")
+            ),
+        )
+
+        self.assertEqual(recovered, 0)
+        self.assertEqual(cursor.existing["status"], "skipped")
+        self.assertEqual(
+            cursor.existing["error_message"],
+            scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        self.assertEqual(cursor.attempt_records[0]["status"], "failed")
+        self.assertEqual(cursor.run_records[0]["status"], "completed")
 
     def test_four_attempt_limit_disables_retry_after_final_failure(self):
         cursor = EmailFakeCursor(existing={

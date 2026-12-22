@@ -101,6 +101,14 @@ class FakeCursor:
                     "scheduler_run_id": pending["scheduler_run_id"],
                     "retry_count": pending.get("retry_count", 0),
                     "timezone_snapshot": pending["timezone_snapshot"],
+                    "scheduled_date": pending.get(
+                        "scheduled_date",
+                        date(2026, 12, 1),
+                    ),
+                    "scheduled_time": pending.get(
+                        "scheduled_time",
+                        time(9, 0),
+                    ),
                     "attempt_id": pending.get("attempt_id", 920),
                     "attempt_number": pending.get("attempt_number", 1),
                     "attempted_at": pending["attempted_at"],
@@ -128,6 +136,8 @@ class FakeCursor:
                         "scheduler_run_id": record["scheduler_run_id"],
                         "retry_count": record.get("retry_count", 0),
                         "timezone_snapshot": record["timezone_snapshot"],
+                        "scheduled_date": record.get("scheduled_date"),
+                        "scheduled_time": record.get("scheduled_time"),
                         "attempt_id": latest_attempt["id"],
                         "attempt_number": latest_attempt["attempt_number"],
                         "attempted_at": latest_attempt["attempted_at"],
@@ -300,6 +310,16 @@ class FakeCursor:
                 "status": params[1],
                 "error_message": params[2],
             })
+        elif (
+            "update reminder_log" in sql
+            and "set status = 'skipped'" in sql
+            and "where id = %s" in sql
+        ):
+            record = self._find_record(params[1])
+            record.update({
+                "status": "skipped",
+                "error_message": params[0],
+            })
         elif "update reminder_log" in sql and "set status = %s" in sql:
             if "sent_at = %s" in sql:
                 record = self._find_record(params[-1])
@@ -406,6 +426,28 @@ class FakeCursor:
                     "reminders_found": params[5],
                 })
             self.run_records.append(run)
+            self.result = None
+        elif (
+            "update scheduler_runs" in sql
+            and "notifications_processed = notifications_processed + %s" in sql
+        ):
+            run = next(
+                (
+                    candidate
+                    for candidate in self.run_records
+                    if candidate["id"] == params[-1]
+                ),
+                None,
+            )
+            if run is not None:
+                run["status"] = params[1]
+                run["completed_at"] = params[0]
+                run["notifications_processed"] = (
+                    run.get("notifications_processed", 0) + params[2]
+                )
+                run["failed"] = run.get("failed", 0) + params[3]
+                run["error_message"] = params[4]
+            self.recovered_run_updates.append(params)
             self.result = None
         elif (
             "update scheduler_runs" in sql
@@ -721,6 +763,76 @@ def retry_reminder(
 
 
 class SlackSchedulerDeliveryTests(unittest.TestCase):
+    def test_startup_eligibility_compares_instants_across_dst(self):
+        startup_at = datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
+
+        self.assertTrue(scheduler_model._is_scheduled_before_startup(
+            datetime(2026, 3, 8, 1, 59),
+            startup_at,
+            "America/New_York",
+        ))
+        self.assertFalse(scheduler_model._is_scheduled_before_startup(
+            datetime(2026, 3, 8, 3, 0),
+            startup_at,
+            "America/New_York",
+        ))
+        self.assertFalse(scheduler_model._is_scheduled_before_startup(
+            startup_at,
+            startup_at,
+            "America/New_York",
+        ))
+
+    def test_prestartup_due_slack_occurrence_is_permanently_skipped(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=datetime(2026, 12, 1, 9, 0, tzinfo=zone),
+            startup_at=datetime(2026, 12, 1, 9, 0, 1, tzinfo=zone),
+            expiry_date=datetime(2026, 12, 1, 9, 0, 1),
+            scheduled_at=datetime(2026, 12, 1, 9, 0),
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(
+            cursor.records_created[0]["error_message"],
+            scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_prestartup_slack_retry_is_not_reactivated(self):
+        existing = {
+            "id": 42,
+            "status": "retrying",
+            "renewal_cycle_id": "cycle-1",
+            "retry_count": 1,
+        }
+        candidate = retry_reminder(
+            existing=existing,
+            attempted_at=datetime(2026, 12, 1, 8, 50),
+        )
+        result, cursor, send = self.run_scheduler(
+            existing=existing,
+            retry_candidates=[candidate],
+            run_type="automatic",
+            now=datetime(
+                2026, 12, 1, 9, 0,
+                tzinfo=ZoneInfo("America/New_York"),
+            ),
+            startup_at=datetime(
+                2026, 12, 1, 9, 0, 1,
+                tzinfo=ZoneInfo("America/New_York"),
+            ),
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertEqual(
+            existing["error_message"],
+            scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
     def test_slack_scheduler_logs_substage_durations(self):
         with self.assertLogs("models.scheduler_model", level="INFO") as logs:
             self.run_scheduler()
@@ -767,6 +879,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         due_items=None,
         item_offset=0,
         item_batch_size=None,
+        startup_at=None,
     ):
         due_data = due_reminders(
             recipient_status=item_status,
@@ -866,6 +979,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                             include_new_due=include_new_due,
                             item_offset=item_offset,
                             item_batch_size=item_batch_size,
+                            startup_at=startup_at,
                         )
                         if due_query.called:
                             self.assertEqual(
@@ -2247,6 +2361,45 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(cursor.existing["status"], "pending")
         self.assertEqual(pending["run_status"], "running")
         send.assert_not_called()
+
+    def test_prestartup_pending_slack_is_skipped_during_recovery(self):
+        pending = {
+            "reminder_log_id": 42,
+            "scheduler_run_id": 76,
+            "retry_count": 0,
+            "timezone_snapshot": "America/New_York",
+            "run_timezone_snapshot": "America/New_York",
+            "run_status": "running",
+            "attempt_id": 920,
+            "attempt_number": 1,
+            "attempted_at": datetime(2026, 12, 1, 8, 50),
+            "scheduled_date": date(2026, 12, 1),
+            "scheduled_time": time(8, 0),
+        }
+        cursor = FakeCursor(stale_pending=[pending])
+        cursor.attempt_records = [{
+            "id": 920,
+            "reminder_log_id": 42,
+            "attempt_number": 1,
+            "status": "pending",
+        }]
+
+        recovered = scheduler_model._recover_stale_pending_reminders(
+            cursor,
+            datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc),
+            startup_at=datetime(
+                2026, 12, 1, 9, 0, tzinfo=ZoneInfo("America/New_York")
+            ),
+        )
+
+        self.assertEqual(recovered, 0)
+        self.assertEqual(cursor.existing["status"], "skipped")
+        self.assertEqual(
+            cursor.existing["error_message"],
+            scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        self.assertEqual(cursor.attempt_records[0]["status"], "failed")
+        self.assertEqual(cursor.run_records[0]["status"], "completed")
 
     def test_retry_waits_five_minutes_then_succeeds(self):
         existing = {

@@ -1,6 +1,6 @@
 
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from flask import Flask, current_app, jsonify, request, session
@@ -80,6 +80,7 @@ def create_app():
     app_env = get_app_env()
     secret_key = get_secret_key()
     get_mysql_config()
+    scheduler_startup_at = datetime.now(timezone.utc)
 
     if app_env == "production":
         same_site = "None"
@@ -100,6 +101,7 @@ def create_app():
         )
 
     app = Flask(__name__)
+    app.config["SCHEDULER_STARTUP_AT_UTC"] = scheduler_startup_at
     app.config.update(
         SECRET_KEY=secret_key,
         APP_ENV=app_env,

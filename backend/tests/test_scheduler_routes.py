@@ -205,7 +205,10 @@ class SchedulerRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["execution"], execution)
         self.assertFalse(response.get_json()["execution"]["deliveryEnabled"])
-        run_safe_scheduler.assert_called_once_with(7)
+        run_safe_scheduler.assert_called_once_with(
+            7,
+            startup_at=self.application.config["SCHEDULER_STARTUP_AT_UTC"],
+        )
 
     def test_slack_run_requires_admin_csrf_and_explicit_confirmation(self):
         self.assertEqual(
@@ -267,7 +270,10 @@ class SchedulerRouteTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["execution"], execution)
-        run_slack.assert_called_once_with(7)
+        run_slack.assert_called_once_with(
+            7,
+            startup_at=self.application.config["SCHEDULER_STARTUP_AT_UTC"],
+        )
 
         with patch.object(
             scheduler_routes,

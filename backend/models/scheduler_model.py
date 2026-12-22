@@ -87,6 +87,9 @@ PRE_CREATION_REMINDER_SKIP_REASON = (
     "Skipped because the reminder was scheduled before the item was created "
     "or its expiry schedule was last changed."
 )
+PRE_STARTUP_REMINDER_SKIP_REASON = (
+    "Skipped because the reminder was scheduled before the application started."
+)
 
 SUPPORTED_REMINDER_RULE_CODES = frozenset({
     "3_MONTHS",
@@ -288,6 +291,13 @@ def _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
     )
 
 
+def _is_scheduled_before_startup(scheduled_at, startup_at, timezone_name):
+    return startup_at is not None and (
+        _datetime_utc(scheduled_at, timezone_name)
+        < _datetime_utc(startup_at, timezone_name)
+    )
+
+
 def _is_scheduled_before_item_schedule_established(
     item,
     scheduled_at,
@@ -391,6 +401,7 @@ def _is_terminal_skipped_reminder(existing):
     return (
         ("beyond the configured" in reason and "catch-up window" in reason)
         or "scheduled before the item was created" in reason
+        or "scheduled before the application started" in reason
     )
 
 
@@ -1783,7 +1794,7 @@ def _format_reminder_explanations(reminders):
     )
 
 
-def run_safe_scheduler(admin_id, now=None):
+def run_safe_scheduler(admin_id, now=None, *, startup_at=None):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     try:
@@ -1827,10 +1838,24 @@ def run_safe_scheduler(admin_id, now=None):
             timezone_name,
             settings.get("execution_time"),
         )
+        prestartup_due = [
+            (item, rule)
+            for item, rule in due
+            if _is_scheduled_before_startup(
+                _scheduled_datetime_for(item, rule),
+                startup_at,
+                timezone_name,
+            )
+        ]
+        prestartup_due_keys = {
+            _reminder_status_key(item, rule)
+            for item, rule in prestartup_due
+        }
         precreation_due = [
             (item, rule)
             for item, rule in due
-            if _is_scheduled_before_item_schedule_established(
+            if _reminder_status_key(item, rule) not in prestartup_due_keys
+            and _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
                 timezone_name,
@@ -1885,6 +1910,33 @@ def run_safe_scheduler(admin_id, now=None):
             for item, rule in due:
                 scheduled_at = _scheduled_datetime_for(item, rule)
                 reminder_key = _reminder_status_key(item, rule)
+                if reminder_key in prestartup_due_keys:
+                    for record_status in (
+                        _record_email_processing_status,
+                        _record_slack_processing_status,
+                    ):
+                        if record_status(
+                            cursor,
+                            run_id=run_id,
+                            item=item,
+                            rule=rule,
+                            scheduled_at=scheduled_at,
+                            timezone_name=timezone_name,
+                            cycle_id=item.get("renewal_cycle_id"),
+                            status="skipped",
+                            reason=PRE_STARTUP_REMINDER_SKIP_REASON,
+                        ):
+                            processing_records += 1
+                        else:
+                            duplicate_skips += 1
+                    skipped_reminders.append(
+                        _skipped_slack_reminder(
+                            item,
+                            rule,
+                            PRE_STARTUP_REMINDER_SKIP_REASON,
+                        )
+                    )
+                    continue
                 if reminder_key in precreation_due_keys:
                     for record_status in (
                         _record_email_processing_status,
@@ -2025,6 +2077,14 @@ def run_safe_scheduler(admin_id, now=None):
         else:
             for item, rule in due:
                 scheduled_at = _scheduled_datetime_for(item, rule)
+                startup_skipped = (
+                    _reminder_status_key(item, rule) in prestartup_due_keys
+                )
+                skip_reason = (
+                    PRE_STARTUP_REMINDER_SKIP_REASON
+                    if startup_skipped
+                    else paused_reason
+                )
                 if _record_slack_processing_status(
                     cursor,
                     run_id=run_id,
@@ -2034,16 +2094,17 @@ def run_safe_scheduler(admin_id, now=None):
                     timezone_name=timezone_name,
                     cycle_id=item.get("renewal_cycle_id"),
                     status="skipped",
-                    reason=paused_reason,
+                    reason=skip_reason,
                 ):
                     processing_records += 1
                 else:
                     duplicate_skips += 1
                 skipped_reminders.append(
-                    _skipped_slack_reminder(item, rule, paused_reason)
+                    _skipped_slack_reminder(item, rule, skip_reason)
                 )
                 if (
                     _reminder_status_key(item, rule) in email_due_keys
+                    or startup_skipped
                     or _reminder_status_key(item, rule)
                     in precreation_due_keys
                 ):
@@ -2056,7 +2117,7 @@ def run_safe_scheduler(admin_id, now=None):
                         timezone_name=timezone_name,
                         cycle_id=item.get("renewal_cycle_id"),
                         status="skipped",
-                        reason=paused_reason,
+                        reason=skip_reason,
                     ):
                         processing_records += 1
                     else:
@@ -2327,7 +2388,25 @@ def _reserve_slack_reminder(
     cycle_id,
     message,
     reserved_at,
+    startup_at=None,
 ):
+    if _is_scheduled_before_startup(
+        scheduled_at,
+        startup_at,
+        timezone_name,
+    ):
+        _record_slack_processing_status(
+            cursor,
+            run_id=run_id,
+            item=item,
+            rule=rule,
+            scheduled_at=scheduled_at,
+            timezone_name=timezone_name,
+            cycle_id=cycle_id,
+            status="skipped",
+            reason=PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        return None, PRE_STARTUP_REMINDER_SKIP_REASON
     if _is_scheduled_before_item_schedule_established(
         item,
         scheduled_at,
@@ -2490,11 +2569,23 @@ def _reserve_slack_retry(
     default_channel=None,
     current_utc=None,
     timezone_name=None,
+    startup_at=None,
 ):
     expiry_timezone = timezone_name or candidate.get(
         "timezone_snapshot",
         "America/New_York",
     )
+    if startup_at is not None and _is_scheduled_before_startup(
+        _retry_scheduled_datetime(candidate),
+        startup_at,
+        candidate.get("timezone_snapshot", expiry_timezone),
+    ):
+        _mark_retry_skipped(
+            cursor,
+            candidate,
+            PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        return None, PRE_STARTUP_REMINDER_SKIP_REASON
     if (
         candidate.get("created_at_timestamp") is not None
         and _is_scheduled_before_item_schedule_established(
@@ -2572,7 +2663,7 @@ def _reserve_slack_retry(
     }, None
 
 
-def _recover_stale_pending_reminders(cursor, now_utc):
+def _recover_stale_pending_reminders(cursor, now_utc, *, startup_at=None):
     cursor.execute(
         f"""
         SELECT
@@ -2580,6 +2671,8 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             rl.scheduler_run_id,
             rl.retry_count,
             rl.timezone_snapshot,
+            rl.scheduled_date,
+            rl.scheduled_time,
             latest.id AS attempt_id,
             latest.attempt_number,
             latest.attempted_at,
@@ -2617,6 +2710,55 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             reminder["attempted_at"],
             reminder["timezone_snapshot"],
         )
+        if startup_at is not None and _is_scheduled_before_startup(
+            datetime.combine(
+                reminder["scheduled_date"],
+                _as_time(reminder["scheduled_time"]),
+            ),
+            startup_at,
+            reminder["timezone_snapshot"],
+        ):
+            cursor.execute(
+                """
+                UPDATE reminder_log_attempts
+                SET status = 'failed',
+                    error_message = %s
+                WHERE id = %s
+                    AND status = 'pending'
+                """,
+                (PRE_STARTUP_REMINDER_SKIP_REASON, reminder["attempt_id"]),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "The pre-startup Slack attempt was not reconciled."
+                )
+            cursor.execute(
+                """
+                UPDATE reminder_log
+                SET status = 'skipped',
+                    error_message = %s
+                WHERE id = %s
+                    AND status = 'pending'
+                """,
+                (
+                    PRE_STARTUP_REMINDER_SKIP_REASON,
+                    reminder["reminder_log_id"],
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "The pre-startup Slack reminder was not reconciled."
+                )
+            run_recovery = recovered_by_run.setdefault(
+                reminder["scheduler_run_id"],
+                {
+                    "count": 0,
+                    "failed": 0,
+                    "timezone_snapshot": reminder["run_timezone_snapshot"],
+                },
+            )
+            run_recovery["count"] += 1
+            continue
         if now_utc - reserved_at_utc < SLACK_PENDING_STALE_AFTER:
             continue
 
@@ -2654,10 +2796,12 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             reminder["scheduler_run_id"],
             {
                 "count": 0,
+                "failed": 0,
                 "timezone_snapshot": reminder["run_timezone_snapshot"],
             },
         )
         run_recovery["count"] += 1
+        run_recovery["failed"] += 1
 
     for scheduler_run_id, recovery in recovered_by_run.items():
         completed_at = now_utc.astimezone(
@@ -2667,7 +2811,7 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             """
             UPDATE scheduler_runs
             SET completed_at = %s,
-                status = 'failed',
+                status = %s,
                 notifications_processed = notifications_processed + %s,
                 failed = failed + %s,
                 error_message = COALESCE(error_message, %s)
@@ -2677,16 +2821,21 @@ def _recover_stale_pending_reminders(cursor, now_utc):
             """,
             (
                 completed_at,
+                "failed" if recovery["failed"] else "completed",
                 recovery["count"],
-                recovery["count"],
-                SLACK_PENDING_OUTCOME_UNKNOWN,
+                recovery["failed"],
+                (
+                    SLACK_PENDING_OUTCOME_UNKNOWN
+                    if recovery["failed"]
+                    else PRE_STARTUP_REMINDER_SKIP_REASON
+                ),
                 scheduler_run_id,
             ),
         )
         if cursor.rowcount != 1:
             raise RuntimeError("The abandoned Slack scheduler run was not reconciled.")
 
-    return sum(recovery["count"] for recovery in recovered_by_run.values())
+    return sum(recovery["failed"] for recovery in recovered_by_run.values())
 
 
 def _retry_error_message(error):
@@ -2721,13 +2870,13 @@ def _record_slack_attempt(
     rule = reservation["rule"]
     attempt_number = reservation["attempt_number"]
     success = bool(delivery["success"])
-    skipped_before_creation = (
-        (delivery.get("error") or {}).get("code")
-        == "scheduled_before_creation"
-    )
+    skipped_for_eligibility = (delivery.get("error") or {}).get("code") in {
+        "scheduled_before_creation",
+        "scheduled_before_startup",
+    }
     retryable = (
         not success
-        and not skipped_before_creation
+        and not skipped_for_eligibility
         and attempt_number < SLACK_MAX_ATTEMPTS
         and _is_retryable_slack_error(delivery.get("error"))
     )
@@ -2735,7 +2884,7 @@ def _record_slack_attempt(
         "sent"
         if success
         else "skipped"
-        if skipped_before_creation
+        if skipped_for_eligibility
         else "retrying"
         if retryable
         else "failed"
@@ -2795,7 +2944,7 @@ def _record_slack_attempt(
         raise RuntimeError("The pending Slack reminder was not updated.")
 
     attempt_status = (
-        "sent" if success else "skipped" if skipped_before_creation else "failed"
+        "sent" if success else "skipped" if skipped_for_eligibility else "failed"
     )
     _record_activity_with_duration(
         cursor,
@@ -2845,6 +2994,7 @@ def run_slack_scheduler(
     include_retries=True,
     item_offset=0,
     item_batch_size=None,
+    startup_at=None,
 ):
     if run_type not in {"manual", "automatic"}:
         raise ValueError("run_type must be 'manual' or 'automatic'.")
@@ -2912,9 +3062,23 @@ def run_slack_scheduler(
             for item, rule in due
             if not _is_item_expired(item, local_now, timezone_name)
         ]
+        prestartup_due = [
+            (item, rule)
+            for item, rule in due
+            if _is_scheduled_before_startup(
+                _scheduled_datetime_for(item, rule),
+                startup_at,
+                timezone_name,
+            )
+        ]
+        prestartup_keys = {
+            _reminder_status_key(item, rule)
+            for item, rule in prestartup_due
+        }
         precreation_due = [
             (item, rule)
             for item, rule in due
+            if _reminder_status_key(item, rule) not in prestartup_keys
             if _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
@@ -2924,6 +3088,7 @@ def run_slack_scheduler(
         due = [
             (item, rule)
             for item, rule in due
+            if _reminder_status_key(item, rule) not in prestartup_keys
             if not _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
@@ -2946,7 +3111,7 @@ def run_slack_scheduler(
                 return None
             existing_cycles = _get_existing_slack_reminder_statuses(
                 cursor,
-                due + precreation_due,
+                due + precreation_due + prestartup_due,
             )
             slack_catch_up_window_minutes = _slack_catch_up_window_minutes()
             recovery_window = timedelta(minutes=slack_catch_up_window_minutes)
@@ -2969,10 +3134,15 @@ def run_slack_scheduler(
             if not include_new_due:
                 due = []
                 precreation_due = []
+                prestartup_due = []
                 recovery_reminder_keys = set()
 
         recovered_pending = (
-            _recover_stale_pending_reminders(cursor, now_utc)
+            _recover_stale_pending_reminders(
+                cursor,
+                now_utc,
+                startup_at=startup_at,
+            )
             if run_type == "automatic"
             else 0
         )
@@ -2981,17 +3151,46 @@ def run_slack_scheduler(
             if include_retries and slack_delivery_enabled
             else []
         )
+        startup_retry_candidates = []
+        startup_retry_ids = set()
+        for candidate in retry_candidates:
+            candidate_timezone = candidate.get(
+                "timezone_snapshot",
+                timezone_name,
+            )
+            if startup_at is not None and _is_scheduled_before_startup(
+                _retry_scheduled_datetime(candidate),
+                startup_at,
+                candidate_timezone,
+            ):
+                if _mark_retry_skipped(
+                    cursor,
+                    candidate,
+                    PRE_STARTUP_REMINDER_SKIP_REASON,
+                ):
+                    startup_retry_candidates.append(candidate)
+                    startup_retry_ids.add(candidate["reminder_log_id"])
         due_retries = [
             candidate
             for candidate in retry_candidates
+            if candidate["reminder_log_id"] not in startup_retry_ids
             if (
                 candidate["current_cycle_id"] != candidate["renewal_cycle_id"]
                 or candidate.get("item_expired", False)
                 or _is_retry_due(candidate, now_utc)
             )
         ]
-        reminders_due_found = len(due) + len(missed_due) + len(precreation_due)
-        reminders_found = reminders_due_found + len(due_retries)
+        reminders_due_found = (
+            len(due)
+            + len(missed_due)
+            + len(precreation_due)
+            + len(prestartup_due)
+        )
+        reminders_found = (
+            reminders_due_found
+            + len(due_retries)
+            + len(startup_retry_candidates)
+        )
         slack_template = templates.get("slack", {})
         ineligible_due = []
         for item, rule in due:
@@ -3016,6 +3215,9 @@ def run_slack_scheduler(
         skip_candidates = [
             (item, rule, PRE_CREATION_REMINDER_SKIP_REASON)
             for item, rule in precreation_due
+        ] + [
+            (item, rule, PRE_STARTUP_REMINDER_SKIP_REASON)
+            for item, rule in prestartup_due
         ] + missed_candidates + ineligible_due
         _log_stage_duration(
             "Slack reminder filtering",
@@ -3035,6 +3237,7 @@ def run_slack_scheduler(
             )
             and not due_retries
             and not recovered_pending
+            and not startup_retry_candidates
         ):
             if not skip_candidates:
                 connection.rollback()
@@ -3132,6 +3335,26 @@ def run_slack_scheduler(
         reservations = []
         reservation_started = monotonic()
 
+        for item, rule in prestartup_due:
+            _record_slack_processing_status(
+                cursor,
+                run_id=run_id,
+                item=item,
+                rule=rule,
+                scheduled_at=_scheduled_datetime_for(item, rule),
+                timezone_name=timezone_name,
+                cycle_id=item.get("renewal_cycle_id"),
+                status="skipped",
+                reason=PRE_STARTUP_REMINDER_SKIP_REASON,
+            )
+            skipped_reminders.append(
+                _skipped_slack_reminder(
+                    item,
+                    rule,
+                    PRE_STARTUP_REMINDER_SKIP_REASON,
+                )
+            )
+
         for item, rule in missed_due:
             reason = _slack_overdue_skip_reason(
                 slack_recovery_window_minutes
@@ -3171,6 +3394,19 @@ def run_slack_scheduler(
                     item,
                     rule,
                     PRE_CREATION_REMINDER_SKIP_REASON,
+                )
+            )
+
+        for candidate in startup_retry_candidates:
+            skipped_reminders.append(
+                _skipped_slack_reminder(
+                    {
+                        "item_record_id": candidate["item_record_id"],
+                        "item_name": candidate["item_name"],
+                        "employee_name": candidate.get("employee_name"),
+                    },
+                    {"name": candidate["rule_name"]},
+                    PRE_STARTUP_REMINDER_SKIP_REASON,
                 )
             )
 
@@ -3284,6 +3520,7 @@ def run_slack_scheduler(
                         now,
                         timezone_name,
                     ).astimezone(zone).replace(tzinfo=None),
+                    startup_at=startup_at,
                 )
                 if skip_reason:
                     duplicate_skips += 1
@@ -3299,6 +3536,7 @@ def run_slack_scheduler(
                     "rule": rule,
                     "message": message,
                     "timezone_name": timezone_name,
+                    "startup_at": startup_at,
                     "recipient": {
                         "status": item["slack_recipient_status"],
                         "slack_enabled": bool(item["slack_recipient_enabled"]),
@@ -3471,6 +3709,7 @@ def run_slack_scheduler(
                     slack_config.default_channel,
                     current_utc=_scheduler_now_utc(now, timezone_name),
                     timezone_name=timezone_name,
+                    startup_at=startup_at,
                 )
                 if skip_reason:
                     skipped_reminders.append(
@@ -3491,6 +3730,7 @@ def run_slack_scheduler(
                     ),
                     "timezone_name": candidate["timezone_snapshot"],
                     "expiry_timezone_name": timezone_name,
+                    "startup_at": startup_at,
                     "recipient": {
                         "status": candidate["recipient_status"],
                         "slack_enabled": bool(candidate["slack_enabled"]),
@@ -3547,6 +3787,22 @@ def run_slack_scheduler(
                         "error": {
                             "code": "scheduled_before_creation",
                             "detail": PRE_CREATION_REMINDER_SKIP_REASON,
+                        },
+                        "provider_message_id": None,
+                        "channel": reservation["recipient"].get(
+                            "slack_channel"
+                        ),
+                    }
+                elif _is_scheduled_before_startup(
+                    reservation["scheduled_at"],
+                    reservation.get("startup_at"),
+                    reservation["timezone_name"],
+                ):
+                    delivery = {
+                        "success": False,
+                        "error": {
+                            "code": "scheduled_before_startup",
+                            "detail": PRE_STARTUP_REMINDER_SKIP_REASON,
                         },
                         "provider_message_id": None,
                         "channel": reservation["recipient"].get(
@@ -3946,7 +4202,25 @@ def _reserve_email_reminder(
     email_address,
     message_snapshot,
     reserved_at,
+    startup_at=None,
 ):
+    if _is_scheduled_before_startup(
+        scheduled_at,
+        startup_at,
+        timezone_name,
+    ):
+        _record_email_processing_status(
+            cursor,
+            run_id=run_id,
+            item=item,
+            rule=rule,
+            scheduled_at=scheduled_at,
+            timezone_name=timezone_name,
+            cycle_id=cycle_id,
+            status="skipped",
+            reason=PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        return None, PRE_STARTUP_REMINDER_SKIP_REASON
     if _is_scheduled_before_item_schedule_established(
         item,
         scheduled_at,
@@ -4113,11 +4387,23 @@ def _reserve_email_retry(
     *,
     current_utc=None,
     timezone_name=None,
+    startup_at=None,
 ):
     expiry_timezone = timezone_name or candidate.get(
         "timezone_snapshot",
         "America/New_York",
     )
+    if startup_at is not None and _is_scheduled_before_startup(
+        _retry_scheduled_datetime(candidate),
+        startup_at,
+        candidate.get("timezone_snapshot", expiry_timezone),
+    ):
+        _mark_retry_skipped(
+            cursor,
+            candidate,
+            PRE_STARTUP_REMINDER_SKIP_REASON,
+        )
+        return None, PRE_STARTUP_REMINDER_SKIP_REASON
     if (
         candidate.get("created_at_timestamp") is not None
         and _is_scheduled_before_item_schedule_established(
@@ -4183,13 +4469,20 @@ def _reserve_email_retry(
     }, None
 
 
-def _recover_stale_pending_email_reminders(cursor, now_utc):
+def _recover_stale_pending_email_reminders(
+    cursor,
+    now_utc,
+    *,
+    startup_at=None,
+):
     cursor.execute(
         """
         SELECT
             rl.id AS reminder_log_id,
             rl.scheduler_run_id,
             rl.timezone_snapshot,
+            rl.scheduled_date,
+            rl.scheduled_time,
             latest.id AS attempt_id,
             latest.attempt_number,
             latest.attempted_at,
@@ -4227,6 +4520,55 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
             reminder["attempted_at"],
             reminder["timezone_snapshot"],
         )
+        if startup_at is not None and _is_scheduled_before_startup(
+            datetime.combine(
+                reminder["scheduled_date"],
+                _as_time(reminder["scheduled_time"]),
+            ),
+            startup_at,
+            reminder["timezone_snapshot"],
+        ):
+            cursor.execute(
+                """
+                UPDATE reminder_log_attempts
+                SET status = 'failed',
+                    error_message = %s
+                WHERE id = %s
+                    AND status = 'pending'
+                """,
+                (PRE_STARTUP_REMINDER_SKIP_REASON, reminder["attempt_id"]),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "The pre-startup email attempt was not reconciled."
+                )
+            cursor.execute(
+                """
+                UPDATE reminder_log
+                SET status = 'skipped',
+                    error_message = %s
+                WHERE id = %s
+                    AND status = 'pending'
+                """,
+                (
+                    PRE_STARTUP_REMINDER_SKIP_REASON,
+                    reminder["reminder_log_id"],
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "The pre-startup email reminder was not reconciled."
+                )
+            run_recovery = recovered_by_run.setdefault(
+                reminder["scheduler_run_id"],
+                {
+                    "count": 0,
+                    "failed": 0,
+                    "timezone_snapshot": reminder["run_timezone_snapshot"],
+                },
+            )
+            run_recovery["count"] += 1
+            continue
         if now_utc - reserved_at_utc < EMAIL_PENDING_STALE_AFTER:
             continue
 
@@ -4264,10 +4606,12 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
             reminder["scheduler_run_id"],
             {
                 "count": 0,
+                "failed": 0,
                 "timezone_snapshot": reminder["run_timezone_snapshot"],
             },
         )
         run_recovery["count"] += 1
+        run_recovery["failed"] += 1
 
     for scheduler_run_id, recovery in recovered_by_run.items():
         completed_at = now_utc.astimezone(
@@ -4277,7 +4621,7 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
             """
             UPDATE scheduler_runs
             SET completed_at = %s,
-                status = 'failed',
+                status = %s,
                 notifications_processed = notifications_processed + %s,
                 failed = failed + %s,
                 error_message = COALESCE(error_message, %s)
@@ -4287,9 +4631,14 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
             """,
             (
                 completed_at,
+                "failed" if recovery["failed"] else "completed",
                 recovery["count"],
-                recovery["count"],
-                EMAIL_PENDING_OUTCOME_UNKNOWN,
+                recovery["failed"],
+                (
+                    EMAIL_PENDING_OUTCOME_UNKNOWN
+                    if recovery["failed"]
+                    else PRE_STARTUP_REMINDER_SKIP_REASON
+                ),
                 scheduler_run_id,
             ),
         )
@@ -4297,7 +4646,7 @@ def _recover_stale_pending_email_reminders(cursor, now_utc):
             raise RuntimeError(
                 "The abandoned email scheduler run was not reconciled."
             )
-    return sum(recovery["count"] for recovery in recovered_by_run.values())
+    return sum(recovery["failed"] for recovery in recovered_by_run.values())
 
 
 def _email_error_details(error):
@@ -4316,6 +4665,7 @@ def _email_error_details(error):
         ),
         "item_expired": ITEM_EXPIRED_BEFORE_DELIVERY,
         "scheduled_before_creation": PRE_CREATION_REMINDER_SKIP_REASON,
+        "scheduled_before_startup": PRE_STARTUP_REMINDER_SKIP_REASON,
         "configuration_error": "Email delivery configuration is invalid.",
         "recipient_email_missing": "A selected recipient email address is missing.",
         "recipient_email_invalid": "A selected recipient email address is invalid.",
@@ -4455,9 +4805,12 @@ def _record_email_attempt(
         delivery_error = None
     success_value = delivery.get("success")
     success = success_value is True
-    skipped_before_creation = (
+    skipped_for_eligibility = (
         isinstance(delivery_error, dict)
-        and delivery_error.get("code") == "scheduled_before_creation"
+        and delivery_error.get("code") in {
+            "scheduled_before_creation",
+            "scheduled_before_startup",
+        }
     )
     malformed_result = (
         not isinstance(success_value, bool)
@@ -4510,7 +4863,7 @@ def _record_email_attempt(
 
     retryable = (
         not success
-        and not skipped_before_creation
+        and not skipped_for_eligibility
         and not outcome_error
         and attempt_number < EMAIL_MAX_ATTEMPTS
         and bool(retryable_email_addresses)
@@ -4520,7 +4873,7 @@ def _record_email_attempt(
         "sent"
         if success
         else "skipped"
-        if skipped_before_creation
+        if skipped_for_eligibility
         else "retrying"
         if retryable
         else "failed"
@@ -4586,7 +4939,7 @@ def _record_email_attempt(
         raise RuntimeError("The pending email reminder was not updated.")
 
     attempt_status = (
-        "sent" if success else "skipped" if skipped_before_creation else "failed"
+        "sent" if success else "skipped" if skipped_for_eligibility else "failed"
     )
     _record_activity_with_duration(
         cursor,
@@ -4695,6 +5048,7 @@ def run_email_scheduler(
     include_retries=True,
     item_offset=0,
     item_batch_size=None,
+    startup_at=None,
 ):
     if run_type not in {"manual", "automatic"}:
         raise ValueError("run_type must be 'manual' or 'automatic'.")
@@ -4773,6 +5127,24 @@ def run_email_scheduler(
             timezone_name,
             settings.get("execution_time"),
         )
+        prestartup_due = [
+            (item, rule)
+            for item, rule in due
+            if _is_scheduled_before_startup(
+                _scheduled_datetime_for(item, rule),
+                startup_at,
+                timezone_name,
+            )
+        ]
+        prestartup_keys = {
+            _reminder_status_key(item, rule)
+            for item, rule in prestartup_due
+        }
+        due = [
+            (item, rule)
+            for item, rule in due
+            if _reminder_status_key(item, rule) not in prestartup_keys
+        ]
         precreation_due = [
             (item, rule)
             for item, rule in due
@@ -4792,7 +5164,10 @@ def run_email_scheduler(
             connection.rollback()
             return None
 
-        existing_cycles = _get_existing_email_reminder_statuses(cursor, due)
+        existing_cycles = _get_existing_email_reminder_statuses(
+            cursor,
+            due + prestartup_due,
+        )
         due = _filter_email_due_reminders(
             due,
             existing_cycles,
@@ -4825,10 +5200,15 @@ def run_email_scheduler(
             if not include_new_due:
                 due = []
                 precreation_due = []
+                prestartup_due = []
                 recovery_reminder_keys = set()
 
         recovered_pending = (
-            _recover_stale_pending_email_reminders(cursor, now_utc)
+            _recover_stale_pending_email_reminders(
+                cursor,
+                now_utc,
+                startup_at=startup_at,
+            )
             if run_type == "automatic"
             else 0
         )
@@ -4837,9 +5217,29 @@ def run_email_scheduler(
             if include_retries
             else []
         )
+        startup_retry_candidates = []
+        startup_retry_ids = set()
+        for candidate in retry_candidates:
+            candidate_timezone = candidate.get(
+                "timezone_snapshot",
+                timezone_name,
+            )
+            if startup_at is not None and _is_scheduled_before_startup(
+                _retry_scheduled_datetime(candidate),
+                startup_at,
+                candidate_timezone,
+            ):
+                if _mark_retry_skipped(
+                    cursor,
+                    candidate,
+                    PRE_STARTUP_REMINDER_SKIP_REASON,
+                ):
+                    startup_retry_candidates.append(candidate)
+                    startup_retry_ids.add(candidate["reminder_log_id"])
         due_retries = [
             candidate
             for candidate in retry_candidates
+            if candidate["reminder_log_id"] not in startup_retry_ids
             if (
                 candidate["current_cycle_id"] != candidate["renewal_cycle_id"]
                 or candidate.get("item_expired", False)
@@ -4847,7 +5247,12 @@ def run_email_scheduler(
             )
         ]
         reminders_found = (
-            len(due) + len(missed_due) + len(precreation_due) + len(due_retries)
+            len(due)
+            + len(missed_due)
+            + len(precreation_due)
+            + len(prestartup_due)
+            + len(due_retries)
+            + len(startup_retry_candidates)
         )
         ineligible_due = [
             (item, rule, reason)
@@ -4882,9 +5287,19 @@ def run_email_scheduler(
             if paused_reason
             else ineligible_due
         )
+        skip_candidates.extend(
+            (item, rule, PRE_STARTUP_REMINDER_SKIP_REASON)
+            for item, rule in prestartup_due
+        )
         _log_stage_duration("Email reminder filtering", filtering_started)
 
-        if run_type == "automatic" and not due and not due_retries and not recovered_pending:
+        if (
+            run_type == "automatic"
+            and not due
+            and not due_retries
+            and not recovered_pending
+            and not startup_retry_candidates
+        ):
             needs_skip_records = any(
                 (
                     existing_cycles.get(_reminder_status_key(item, rule)) is None
@@ -4963,6 +5378,15 @@ def run_email_scheduler(
                 })
             else:
                 duplicate_skips += 1
+        skipped_reminders.extend(
+            {
+                "itemId": candidate["item_record_id"],
+                "itemName": candidate["item_name"],
+                "ruleName": candidate["rule_name"],
+                "reason": PRE_STARTUP_REMINDER_SKIP_REASON,
+            }
+            for candidate in startup_retry_candidates
+        )
 
         for item, rule in due:
             if (
@@ -5051,6 +5475,7 @@ def run_email_scheduler(
                     now,
                     timezone_name,
                 ).astimezone(zone).replace(tzinfo=None),
+                startup_at=startup_at,
             )
             if skip_reason:
                 duplicate_skips += 1
@@ -5075,6 +5500,7 @@ def run_email_scheduler(
                     "html_body": html_body,
                 },
                 "timezone_name": timezone_name,
+                "startup_at": startup_at,
             })
 
         for candidate in due_retries:
@@ -5177,6 +5603,20 @@ def run_email_scheduler(
                     "reason": reason,
                 })
                 continue
+            if _is_scheduled_before_startup(
+                _retry_scheduled_datetime(candidate),
+                startup_at,
+                candidate.get("timezone_snapshot", timezone_name),
+            ):
+                reason = PRE_STARTUP_REMINDER_SKIP_REASON
+                _mark_retry_skipped(cursor, candidate, reason)
+                skipped_reminders.append({
+                    "itemId": item["item_record_id"],
+                    "itemName": item["item_name"],
+                    "ruleName": rule["name"],
+                    "reason": reason,
+                })
+                continue
             if _is_item_expired(candidate, local_now, timezone_name):
                 reason = "Retry cancelled because the item has expired."
                 _mark_email_retry_failed(cursor, candidate, reason)
@@ -5265,6 +5705,7 @@ def run_email_scheduler(
                 reserved_at,
                 current_utc=_scheduler_now_utc(now, timezone_name),
                 timezone_name=timezone_name,
+                startup_at=startup_at,
             )
             if skip_reason:
                 duplicate_skips += 1
@@ -5283,6 +5724,7 @@ def run_email_scheduler(
                 "message": message,
                 "timezone_name": candidate["timezone_snapshot"],
                 "expiry_timezone_name": timezone_name,
+                "startup_at": startup_at,
             })
 
         _log_stage_duration("Email reservation/claim", reservation_started)
@@ -5334,6 +5776,23 @@ def run_email_scheduler(
                         "error": {
                             "code": "scheduled_before_creation",
                             "detail": PRE_CREATION_REMINDER_SKIP_REASON,
+                        },
+                        "provider_message_id": None,
+                        "channel": "email",
+                        "delivered_addresses": [],
+                        "failed_addresses": reservation["email_addresses"],
+                        "retryable_failed_addresses": [],
+                    }
+                elif _is_scheduled_before_startup(
+                    reservation["scheduled_at"],
+                    reservation.get("startup_at"),
+                    reservation["timezone_name"],
+                ):
+                    delivery = {
+                        "success": False,
+                        "error": {
+                            "code": "scheduled_before_startup",
+                            "detail": PRE_STARTUP_REMINDER_SKIP_REASON,
                         },
                         "provider_message_id": None,
                         "channel": "email",
