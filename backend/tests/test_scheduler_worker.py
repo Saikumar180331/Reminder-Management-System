@@ -23,6 +23,22 @@ import models.scheduler_worker as scheduler_worker
 import models.scheduler_model as scheduler_model
 
 
+def scheduler_result(**overrides):
+    result = {
+        "successfulNotifications": 0,
+        "failedNotifications": 0,
+        "recoveredNotifications": 0,
+        "recoveryCandidates": 0,
+        "retryScheduled": 0,
+        "skippedReminders": [],
+        "batchHasMoreWork": False,
+        "batchHasMoreItems": False,
+        "batchNextOffset": 0,
+    }
+    result.update(overrides)
+    return result
+
+
 class StopAfterWait:
     def __init__(self):
         self.waited = False
@@ -204,12 +220,7 @@ class SchedulerWorkerTests(unittest.TestCase):
             patch.object(
                 scheduler_worker,
                 "run_email_scheduler",
-                return_value={
-                    "successfulNotifications": 0,
-                    "failedNotifications": 0,
-                    "retryScheduled": 0,
-                    "skippedReminders": [],
-                },
+                return_value=scheduler_result(),
             ) as run_email,
         ):
             worker._run_due_reminders()
@@ -233,12 +244,7 @@ class SchedulerWorkerTests(unittest.TestCase):
 
     def test_enabled_worker_runs_without_admin_or_frontend_request(self):
         worker = scheduler_worker.SchedulerWorker(self.app)
-        expected = {
-            "successfulNotifications": 1,
-            "failedNotifications": 0,
-            "retryScheduled": 0,
-            "skippedReminders": [],
-        }
+        expected = scheduler_result(successfulNotifications=1)
 
         def run_without_request(admin_id, **kwargs):
             from flask import has_request_context
@@ -329,33 +335,18 @@ class SchedulerWorkerTests(unittest.TestCase):
     def test_worker_repeats_full_batches_and_advances_item_pages(self):
         worker = scheduler_worker.SchedulerWorker(self.app)
         responses = [
-            {
-                "successfulNotifications": 100,
-                "failedNotifications": 0,
-                "retryScheduled": 0,
-                "skippedReminders": [],
-                "batchHasMoreWork": True,
-                "batchHasMoreItems": True,
-                "batchNextOffset": 100,
-            },
-            {
-                "successfulNotifications": 1,
-                "failedNotifications": 0,
-                "retryScheduled": 0,
-                "skippedReminders": [],
-                "batchHasMoreWork": False,
-                "batchHasMoreItems": True,
-                "batchNextOffset": 100,
-            },
-            {
-                "successfulNotifications": 0,
-                "failedNotifications": 0,
-                "retryScheduled": 0,
-                "skippedReminders": [],
-                "batchHasMoreWork": False,
-                "batchHasMoreItems": False,
-                "batchNextOffset": 100,
-            },
+            scheduler_result(
+                successfulNotifications=100,
+                batchHasMoreWork=True,
+                batchHasMoreItems=True,
+                batchNextOffset=100,
+            ),
+            scheduler_result(
+                successfulNotifications=1,
+                batchHasMoreItems=True,
+                batchNextOffset=100,
+            ),
+            scheduler_result(batchNextOffset=100),
         ]
         with patch.object(
             scheduler_worker,
@@ -368,6 +359,63 @@ class SchedulerWorkerTests(unittest.TestCase):
             [call.kwargs["item_offset"] for call in run_email.call_args_list],
             [0, 0, 100],
         )
+
+    def test_worker_rejects_scheduler_result_missing_required_keys(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        incomplete = scheduler_result()
+        del incomplete["successfulNotifications"]
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "missing required fields: successfulNotifications",
+        ):
+            worker._run_scheduler_batches(
+                lambda *_args, **_kwargs: incomplete,
+                "email",
+            )
+
+    def test_worker_accepts_additional_result_fields_and_zero_counts(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        result = scheduler_result(unexpectedDiagnostic="additional data")
+
+        with self.assertLogs(self.app.logger, level="INFO") as logs:
+            worker._run_scheduler_batches(
+                lambda *_args, **_kwargs: result,
+                "Slack",
+            )
+
+        self.assertIn("Automatic Slack run completed", logs.output[0])
+
+    def test_worker_processes_empty_results_for_both_channels(self):
+        worker = scheduler_worker.SchedulerWorker(self.app)
+        slack_result = scheduler_model._empty_automatic_batch_result(
+            "Slack",
+            [],
+            0,
+            scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
+        )
+        email_result = scheduler_model._empty_automatic_batch_result(
+            "Email",
+            [],
+            0,
+            scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
+        )
+        with (
+            patch.object(
+                scheduler_worker,
+                "run_slack_scheduler",
+                return_value=slack_result,
+            ) as run_slack,
+            patch.object(
+                scheduler_worker,
+                "run_email_scheduler",
+                return_value=email_result,
+            ) as run_email,
+        ):
+            worker._run_due_reminders()
+
+        run_slack.assert_called_once()
+        run_email.assert_called_once()
 
 
 if __name__ == "__main__":

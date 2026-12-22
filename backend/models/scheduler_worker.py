@@ -26,6 +26,61 @@ LOCK_NAME = f"rms_slack_scheduler_{DATABASE_LOCK_SCOPE}"
 LEADER_RETRY_SECONDS = 10
 LOCK_HEARTBEAT_SECONDS = 15
 JOB_INTERVAL_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS
+SCHEDULER_RESULT_REQUIRED_FIELDS = (
+    "successfulNotifications",
+    "failedNotifications",
+    "recoveredNotifications",
+    "recoveryCandidates",
+    "retryScheduled",
+    "skippedReminders",
+    "batchHasMoreWork",
+    "batchHasMoreItems",
+    "batchNextOffset",
+)
+
+
+def _validate_scheduler_result(result, channel):
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            f"Automatic {channel} scheduler returned a non-dictionary result."
+        )
+
+    missing = [
+        field
+        for field in SCHEDULER_RESULT_REQUIRED_FIELDS
+        if field not in result
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Automatic {channel} scheduler result is missing required fields: "
+            f"{', '.join(missing)}."
+        )
+
+    count_fields = (
+        "successfulNotifications",
+        "failedNotifications",
+        "recoveredNotifications",
+        "recoveryCandidates",
+        "retryScheduled",
+        "batchNextOffset",
+    )
+    for field in count_fields:
+        if type(result[field]) is not int or result[field] < 0:
+            raise RuntimeError(
+                f"Automatic {channel} scheduler result field {field} "
+                "must be a non-negative integer."
+            )
+    if not isinstance(result["skippedReminders"], list):
+        raise RuntimeError(
+            f"Automatic {channel} scheduler result field skippedReminders "
+            "must be a list."
+        )
+    for field in ("batchHasMoreWork", "batchHasMoreItems"):
+        if type(result[field]) is not bool:
+            raise RuntimeError(
+                f"Automatic {channel} scheduler result field {field} "
+                "must be a boolean."
+            )
 
 
 class SchedulerWorker:
@@ -172,21 +227,22 @@ class SchedulerWorker:
             if result is None:
                 return
 
+            _validate_scheduler_result(result, channel)
             self.app.logger.info(
                 "Automatic %s run completed: %s sent "
                 "(%s recovered from %s candidates), %s failed, "
                 "%s retry scheduled, %s skipped.",
                 channel,
                 result["successfulNotifications"],
-                result.get("recoveredNotifications", 0),
-                result.get("recoveryCandidates", 0),
+                result["recoveredNotifications"],
+                result["recoveryCandidates"],
                 result["failedNotifications"],
                 result["retryScheduled"],
                 len(result["skippedReminders"]),
             )
-            if result.get("batchHasMoreWork"):
+            if result["batchHasMoreWork"]:
                 continue
-            if not result.get("batchHasMoreItems"):
+            if not result["batchHasMoreItems"]:
                 return
             item_offset = result["batchNextOffset"]
 

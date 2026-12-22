@@ -159,6 +159,8 @@ class FakeCursor:
                     "item_record_id": row.get("item_record_id", 11),
                     "reminder_rule_id": row.get("reminder_rule_id", 3),
                     "renewal_cycle_id": row.get("renewal_cycle_id"),
+                    "scheduled_date": row.get("scheduled_date"),
+                    "rule_code": row.get("rule_code"),
                     "status": row.get("status"),
                     "retry_count": row.get("retry_count", 0),
                     "attempt_count": len([
@@ -762,6 +764,9 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         expiry_schedule_changed_timestamp=None,
         scheduled_at=None,
         latest_item_state=None,
+        due_items=None,
+        item_offset=0,
+        item_batch_size=None,
     ):
         due_data = due_reminders(
             recipient_status=item_status,
@@ -779,6 +784,8 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 expiry_schedule_changed_timestamp
             ),
         )
+        if due_items is not None:
+            due_data = (*due_data[:3], due_items)
         if scheduled_at is not None:
             item = due_data[0][0]
             item["_scheduled_at"] = scheduled_at
@@ -857,6 +864,8 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                             ),
                             run_type=run_type,
                             include_new_due=include_new_due,
+                            item_offset=item_offset,
+                            item_batch_size=item_batch_size,
                         )
                         if due_query.called:
                             self.assertFalse(
@@ -866,6 +875,22 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                                 )
                             )
         return result, fake_cursor, send
+
+    def test_empty_automatic_batch_returns_complete_worker_result(self):
+        result, _cursor, send = self.run_scheduler(
+            run_type="automatic",
+            due_items=[],
+            item_batch_size=100,
+        )
+
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(result["failedNotifications"], 0)
+        self.assertEqual(result["recoveredNotifications"], 0)
+        self.assertEqual(result["recoveryCandidates"], 0)
+        self.assertEqual(result["retryScheduled"], 0)
+        self.assertEqual(result["skippedReminders"], [])
+        self.assertFalse(result["batchHasMoreItems"])
+        send.assert_not_called()
 
     def test_success_records_provider_message_id(self):
         result, cursor, send = self.run_scheduler()

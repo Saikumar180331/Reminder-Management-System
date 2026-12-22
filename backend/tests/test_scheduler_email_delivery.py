@@ -536,6 +536,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         run_type="automatic",
         now=None,
         latest_item_state=None,
+        item_offset=0,
+        item_batch_size=None,
     ):
         cursor = EmailFakeCursor(
             app_email_enabled=app_email_enabled,
@@ -608,8 +610,68 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 None,
                 now=self.now if now is None else now,
                 run_type=run_type,
+                item_offset=item_offset,
+                item_batch_size=item_batch_size,
             )
         return result, cursor, connection, send
+
+    def test_empty_automatic_batch_returns_complete_worker_result(self):
+        result, _cursor, _connection, send = self.run_email_scheduler(
+            items=self.items,
+            due=[],
+            item_batch_size=100,
+        )
+
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(result["failedNotifications"], 0)
+        self.assertEqual(result["recoveredNotifications"], 0)
+        self.assertEqual(result["recoveryCandidates"], 0)
+        self.assertEqual(result["retryScheduled"], 0)
+        self.assertEqual(result["skippedReminders"], [])
+        self.assertFalse(result["batchHasMoreItems"])
+        self.assertEqual(result["batchNextOffset"], len(self.items))
+        send.assert_not_called()
+
+    def test_existing_historical_skip_is_reported_in_empty_batch_result(self):
+        zone = ZoneInfo("America/New_York")
+        item = dict(self.items[0])
+        item.update({
+            "expiry_date": datetime(2026, 12, 31, 9, 0),
+            "_scheduled_at": datetime(2026, 12, 21, 9, 0),
+            "created_at_timestamp": datetime(
+                2026, 12, 21, 17, 2, tzinfo=zone
+            ).timestamp(),
+        })
+        rule = dict(self.rules[0], rule_code="DAILY", interval_value=1)
+        existing = {
+            "id": 42,
+            "item_record_id": item["item_record_id"],
+            "reminder_rule_id": rule["id"],
+            "renewal_cycle_id": item["renewal_cycle_id"],
+            "rule_code": "DAILY",
+            "channel": "email",
+            "scheduled_date": date(2026, 12, 21),
+            "status": "skipped",
+            "retry_count": 0,
+            "error_message": scheduler_model.PRE_CREATION_REMINDER_SKIP_REASON,
+        }
+
+        result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
+            existing=existing,
+            now=datetime(2026, 12, 22, 9, 0, tzinfo=zone),
+            item_batch_size=100,
+        )
+
+        self.assertEqual(result["remindersFound"], 1)
+        self.assertEqual(len(result["skippedReminders"]), 1)
+        self.assertIn(
+            "before the item was created",
+            result["skippedReminders"][0]["reason"],
+        )
+        self.assertEqual(cursor.records_created, [])
+        send.assert_not_called()
 
     def run_email_retry(
         self,

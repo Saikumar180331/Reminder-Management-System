@@ -1286,6 +1286,42 @@ def _scheduler_batch_progress(items, item_offset, item_batch_size, reservations=
     }
 
 
+def _empty_automatic_batch_result(
+    channel,
+    items,
+    item_offset,
+    item_batch_size,
+    *,
+    reminders_found=0,
+    skipped_reminders=(),
+):
+    return {
+        "id": None,
+        "executionType": f"Automatic {channel} Delivery",
+        "totalItemsChecked": len(items),
+        "remindersFound": reminders_found,
+        "eligibleReminders": 0,
+        "notificationsProcessed": 0,
+        "successfulNotifications": 0,
+        "failedNotifications": 0,
+        "recoveredPending": 0,
+        "recoveryCandidates": 0,
+        "recoveredNotifications": 0,
+        "retryScheduled": 0,
+        "skippedDuplicates": 0,
+        "skippedReminders": list(skipped_reminders),
+        "executionStatus": "Completed",
+        "notificationsPaused": False,
+        "deliveryEnabled": True,
+        "message": f"No {channel.lower()} reminders were eligible for processing.",
+        **_scheduler_batch_progress(
+            items,
+            item_offset,
+            item_batch_size,
+        ),
+    }
+
+
 def _get_existing_slack_reminder_statuses(cursor, due):
     if not due:
         return {}
@@ -2982,7 +3018,8 @@ def run_slack_scheduler(
             if not skip_candidates:
                 connection.rollback()
                 if item_batch_size is not None:
-                    return _scheduler_batch_progress(
+                    return _empty_automatic_batch_result(
+                        "Slack",
                         items,
                         item_offset,
                         item_batch_size,
@@ -4848,10 +4885,21 @@ def run_email_scheduler(
             if not needs_skip_records:
                 connection.rollback()
                 if item_batch_size is not None:
-                    return _scheduler_batch_progress(
+                    return _empty_automatic_batch_result(
+                        "Email",
                         items,
                         item_offset,
                         item_batch_size,
+                        reminders_found=reminders_found,
+                        skipped_reminders=[
+                            {
+                                "itemId": item["item_record_id"],
+                                "itemName": item["item_name"],
+                                "ruleName": rule["name"],
+                                "reason": reason,
+                            }
+                            for item, rule, reason in skip_candidates
+                        ],
                     )
                 return None
 
