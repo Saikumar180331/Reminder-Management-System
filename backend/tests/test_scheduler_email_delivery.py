@@ -223,6 +223,118 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "body": "Dear Team,\n{{company_name}}: {{item_name}} {{expiry_date}}",
         }
 
+    def test_terminal_daily_skip_does_not_repeat_per_occurrence_database_check(self):
+        item = dict(self.items[0])
+        item["expiry_date"] = datetime(2026, 12, 4, 9, 0, 1)
+        daily_rule = {
+            "id": 3,
+            "rule_code": "DAILY",
+            "name": "Daily",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        due_items = []
+        for day in (1, 2):
+            daily_item = dict(item)
+            daily_item["_scheduled_at"] = datetime(2026, 12, day, 9, 0)
+            due_items.append((daily_item, daily_rule))
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "scheduled_date": date(2026, 12, 1),
+            "rule_code": "DAILY",
+            "channel": "email",
+            "status": "skipped",
+            "error_message": scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+            "retry_count": 0,
+            "attempt_records": [],
+        }
+
+        with patch.object(
+            scheduler_model,
+            "_record_email_processing_status",
+            wraps=scheduler_model._record_email_processing_status,
+        ) as record_status:
+            result, _cursor, _connection, send = self.run_email_scheduler(
+                items=[item],
+                due=due_items,
+                existing=existing,
+                now=datetime(
+                    2026, 12, 2, 9, 0,
+                    tzinfo=ZoneInfo("America/New_York"),
+                ),
+                startup_at=datetime(
+                    2026, 12, 2, 8, 0,
+                    tzinfo=ZoneInfo("America/New_York"),
+                ),
+            )
+
+        record_status.assert_not_called()
+        self.assertEqual(result["successfulNotifications"], 1)
+        send.assert_called_once()
+
+    def test_status_and_retry_queries_scope_cycles_and_latest_attempts(self):
+        cursor = EmailFakeCursor()
+
+        scheduler_model._get_existing_email_reminder_statuses(
+            cursor,
+            self.due,
+        )
+        status_query = cursor.queries[-1]
+        self.assertIn(
+            "current_item.renewal_cycle_id <=> rl.renewal_cycle_id",
+            status_query,
+        )
+
+        scheduler_model._get_email_retry_candidates(cursor)
+        retry_query = " ".join(cursor.queries[-1].lower().split())
+        self.assertIn(
+            "select attempts.reminder_log_id, max(attempts.attempt_number) "
+            "as attempt_number",
+            retry_query,
+        )
+        self.assertIn(
+            "where candidate_log.channel = 'email' "
+            "and candidate_log.status = 'retrying'",
+            retry_query,
+        )
+        self.assertIn("group by attempts.reminder_log_id", retry_query)
+        self.assertIn(
+            "latest.attempt_number = latest_attempt.attempt_number",
+            retry_query,
+        )
+        self.assertNotIn(
+            "latest.attempt_number = ( select max(",
+            retry_query,
+        )
+
+        scheduler_model._recover_stale_pending_email_reminders(
+            cursor,
+            datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc),
+        )
+        recovery_query = " ".join(cursor.queries[-1].lower().split())
+        self.assertIn(
+            "where candidate_log.channel = 'email' "
+            "and candidate_log.status = 'pending'",
+            recovery_query,
+        )
+        self.assertIn(
+            "candidate_run.run_type = 'automatic' "
+            "and candidate_run.status = 'running'",
+            recovery_query,
+        )
+        self.assertIn("group by attempts.reminder_log_id", recovery_query)
+        self.assertIn(
+            "latest.attempt_number = latest_attempt.attempt_number",
+            recovery_query,
+        )
+        self.assertNotIn(
+            "latest.attempt_number = ( select max(",
+            recovery_query,
+        )
+
     def test_email_scheduler_logs_substage_durations(self):
         with self.assertLogs("models.scheduler_model", level="INFO") as logs:
             self.run_email_scheduler()

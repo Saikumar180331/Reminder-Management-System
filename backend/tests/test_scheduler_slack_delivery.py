@@ -172,6 +172,7 @@ class FakeCursor:
                     "scheduled_date": row.get("scheduled_date"),
                     "rule_code": row.get("rule_code"),
                     "status": row.get("status"),
+                    "error_message": row.get("error_message"),
                     "retry_count": row.get("retry_count", 0),
                     "attempt_count": len([
                         attempt for attempt in self.attempt_records
@@ -763,6 +764,119 @@ def retry_reminder(
 
 
 class SlackSchedulerDeliveryTests(unittest.TestCase):
+    def test_terminal_daily_skip_does_not_repeat_per_occurrence_database_check(self):
+        items, _rules, _templates, _due = due_reminders(
+            expiry_date=datetime(2026, 12, 4, 9, 0, 1),
+        )
+        item = items[0]
+        daily_rule = {
+            "id": 3,
+            "rule_code": "DAILY",
+            "name": "Daily",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        due_items = []
+        for day in (1, 2):
+            daily_item = dict(item)
+            daily_item["_scheduled_at"] = datetime(2026, 12, day, 9, 0)
+            due_items.append((daily_item, daily_rule))
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "scheduled_date": date(2026, 12, 1),
+            "rule_code": "DAILY",
+            "channel": "slack",
+            "status": "skipped",
+            "error_message": scheduler_model.PRE_STARTUP_REMINDER_SKIP_REASON,
+            "retry_count": 0,
+            "attempt_records": [],
+        }
+
+        with patch.object(
+            scheduler_model,
+            "_record_slack_processing_status",
+            wraps=scheduler_model._record_slack_processing_status,
+        ) as record_status:
+            result, _cursor, send = self.run_scheduler(
+                existing=existing,
+                run_type="automatic",
+                now=datetime(
+                    2026, 12, 2, 9, 0,
+                    tzinfo=ZoneInfo("America/New_York"),
+                ),
+                startup_at=datetime(
+                    2026, 12, 2, 8, 0,
+                    tzinfo=ZoneInfo("America/New_York"),
+                ),
+                expiry_date=datetime(2026, 12, 4, 9, 0, 1),
+                due_items=due_items,
+            )
+
+        record_status.assert_not_called()
+        self.assertEqual(result["successfulNotifications"], 1)
+        send.assert_called_once()
+
+    def test_status_and_retry_queries_scope_cycles_and_latest_attempts(self):
+        _items, _rules, _templates, due = due_reminders()
+        cursor = FakeCursor()
+
+        scheduler_model._get_existing_slack_reminder_statuses(cursor, due)
+        status_query = cursor.queries[-1]
+        self.assertIn(
+            "current_item.renewal_cycle_id <=> rl.renewal_cycle_id",
+            status_query,
+        )
+
+        scheduler_model._get_slack_retry_candidates(cursor)
+        retry_query = " ".join(cursor.queries[-1].lower().split())
+        self.assertIn(
+            "select attempts.reminder_log_id, max(attempts.attempt_number) "
+            "as attempt_number",
+            retry_query,
+        )
+        self.assertIn(
+            "where candidate_log.channel = 'slack' "
+            "and candidate_log.status = 'retrying'",
+            retry_query,
+        )
+        self.assertIn("group by attempts.reminder_log_id", retry_query)
+        self.assertIn(
+            "latest.attempt_number = latest_attempt.attempt_number",
+            retry_query,
+        )
+        self.assertNotIn(
+            "latest.attempt_number = ( select max(",
+            retry_query,
+        )
+
+        scheduler_model._recover_stale_pending_reminders(
+            cursor,
+            datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc),
+        )
+        recovery_query = " ".join(cursor.queries[-1].lower().split())
+        self.assertIn(
+            "where candidate_log.channel = 'slack' "
+            "and candidate_log.status = 'pending'",
+            recovery_query,
+        )
+        self.assertIn(
+            "candidate_run.run_type = 'automatic' "
+            "and candidate_run.status = 'running'",
+            recovery_query,
+        )
+        self.assertIn("group by attempts.reminder_log_id", recovery_query)
+        self.assertIn(
+            "latest.attempt_number = latest_attempt.attempt_number",
+            recovery_query,
+        )
+        self.assertNotIn(
+            "latest.attempt_number = ( select max(",
+            recovery_query,
+        )
+
     def test_startup_eligibility_compares_instants_across_dst(self):
         startup_at = datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
 

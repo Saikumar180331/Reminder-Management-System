@@ -405,6 +405,12 @@ def _is_terminal_skipped_reminder(existing):
     )
 
 
+def _is_terminal_skipped_occurrence(existing_reminders, item, rule):
+    return _is_terminal_skipped_reminder(
+        existing_reminders.get(_reminder_status_key(item, rule))
+    )
+
+
 def _database_boolean(value, field):
     if isinstance(value, bool):
         return value
@@ -1379,6 +1385,9 @@ def _get_existing_slack_reminder_statuses(cursor, due):
                 ) AS attempt_count
             FROM reminder_log AS rl
             JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
+            JOIN items AS current_item
+                ON current_item.id = rl.item_record_id
+                AND current_item.renewal_cycle_id <=> rl.renewal_cycle_id
             WHERE rl.channel = 'slack'
                 AND rl.item_record_id IN ({item_placeholders})
                 AND rl.reminder_rule_id IN ({rule_placeholders})
@@ -2305,17 +2314,20 @@ def _get_slack_retry_candidates(
             AND r.item_record_id = i.id
         LEFT JOIN companies AS c ON c.id = i.company_id
         JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
-        JOIN reminder_log_attempts AS latest
-            ON latest.reminder_log_id = rl.id
         JOIN (
             SELECT
-                reminder_log_id,
-                MAX(attempt_number) AS attempt_number
-            FROM reminder_log_attempts
-            GROUP BY reminder_log_id
-        ) AS latest_attempt
-            ON latest_attempt.reminder_log_id = latest.reminder_log_id
-            AND latest_attempt.attempt_number = latest.attempt_number
+                attempts.reminder_log_id,
+                MAX(attempts.attempt_number) AS attempt_number
+            FROM reminder_log_attempts AS attempts
+            JOIN reminder_log AS candidate_log
+                ON candidate_log.id = attempts.reminder_log_id
+            WHERE candidate_log.channel = 'slack'
+                AND candidate_log.status = 'retrying'
+            GROUP BY attempts.reminder_log_id
+        ) AS latest_attempt ON latest_attempt.reminder_log_id = rl.id
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = latest_attempt.reminder_log_id
+            AND latest.attempt_number = latest_attempt.attempt_number
         WHERE rl.channel = 'slack'
             AND rl.status = 'retrying'
             AND rl.retry_count < %s
@@ -2682,17 +2694,24 @@ def _recover_stale_pending_reminders(cursor, now_utc, *, startup_at=None):
             ON sr.id = rl.scheduler_run_id
             AND sr.run_type = 'automatic'
             AND sr.status = 'running'
-        JOIN reminder_log_attempts AS latest
-            ON latest.reminder_log_id = rl.id
         JOIN (
             SELECT
-                reminder_log_id,
-                MAX(attempt_number) AS attempt_number
-            FROM reminder_log_attempts
-            GROUP BY reminder_log_id
-        ) AS latest_attempt
-            ON latest_attempt.reminder_log_id = latest.reminder_log_id
-            AND latest_attempt.attempt_number = latest.attempt_number
+                attempts.reminder_log_id,
+                MAX(attempts.attempt_number) AS attempt_number
+            FROM reminder_log_attempts AS attempts
+            JOIN reminder_log AS candidate_log
+                ON candidate_log.id = attempts.reminder_log_id
+            JOIN scheduler_runs AS candidate_run
+                ON candidate_run.id = candidate_log.scheduler_run_id
+                AND candidate_run.run_type = 'automatic'
+                AND candidate_run.status = 'running'
+            WHERE candidate_log.channel = 'slack'
+                AND candidate_log.status = 'pending'
+            GROUP BY attempts.reminder_log_id
+        ) AS latest_attempt ON latest_attempt.reminder_log_id = rl.id
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = latest_attempt.reminder_log_id
+            AND latest.attempt_number = latest_attempt.attempt_number
         WHERE rl.channel = 'slack'
             AND rl.status = 'pending'
             AND latest.status = 'pending'
@@ -3336,6 +3355,12 @@ def run_slack_scheduler(
         reservation_started = monotonic()
 
         for item, rule in prestartup_due:
+            if _is_terminal_skipped_occurrence(
+                existing_cycles,
+                item,
+                rule,
+            ):
+                continue
             _record_slack_processing_status(
                 cursor,
                 run_id=run_id,
@@ -3356,6 +3381,12 @@ def run_slack_scheduler(
             )
 
         for item, rule in missed_due:
+            if _is_terminal_skipped_occurrence(
+                existing_cycles,
+                item,
+                rule,
+            ):
+                continue
             reason = _slack_overdue_skip_reason(
                 slack_recovery_window_minutes
                 if slack_recovery_window_minutes is not None
@@ -3378,6 +3409,12 @@ def run_slack_scheduler(
             )
 
         for item, rule in precreation_due:
+            if _is_terminal_skipped_occurrence(
+                existing_cycles,
+                item,
+                rule,
+            ):
+                continue
             _record_slack_processing_status(
                 cursor,
                 run_id=run_id,
@@ -4043,6 +4080,9 @@ def _get_existing_email_reminder_statuses(cursor, due):
                 ) AS attempt_count
             FROM reminder_log AS rl
             JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
+            JOIN items AS current_item
+                ON current_item.id = rl.item_record_id
+                AND current_item.renewal_cycle_id <=> rl.renewal_cycle_id
             WHERE rl.channel = 'email'
                 AND rl.item_record_id IN ({item_placeholders})
                 AND rl.reminder_rule_id IN ({rule_placeholders})
@@ -4141,17 +4181,20 @@ def _get_email_retry_candidates(
             AND r.item_record_id = i.id
         LEFT JOIN companies AS c ON c.id = i.company_id
         JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
-        JOIN reminder_log_attempts AS latest
-            ON latest.reminder_log_id = rl.id
         JOIN (
             SELECT
-                reminder_log_id,
-                MAX(attempt_number) AS attempt_number
-            FROM reminder_log_attempts
-            GROUP BY reminder_log_id
-        ) AS latest_attempt
-            ON latest_attempt.reminder_log_id = latest.reminder_log_id
-            AND latest_attempt.attempt_number = latest.attempt_number
+                attempts.reminder_log_id,
+                MAX(attempts.attempt_number) AS attempt_number
+            FROM reminder_log_attempts AS attempts
+            JOIN reminder_log AS candidate_log
+                ON candidate_log.id = attempts.reminder_log_id
+            WHERE candidate_log.channel = 'email'
+                AND candidate_log.status = 'retrying'
+            GROUP BY attempts.reminder_log_id
+        ) AS latest_attempt ON latest_attempt.reminder_log_id = rl.id
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = latest_attempt.reminder_log_id
+            AND latest.attempt_number = latest_attempt.attempt_number
         WHERE rl.channel = 'email'
             AND rl.status = 'retrying'
             AND rl.retry_count < %s
@@ -4492,17 +4535,24 @@ def _recover_stale_pending_email_reminders(
             ON sr.id = rl.scheduler_run_id
             AND sr.run_type = 'automatic'
             AND sr.status = 'running'
-        JOIN reminder_log_attempts AS latest
-            ON latest.reminder_log_id = rl.id
         JOIN (
             SELECT
-                reminder_log_id,
-                MAX(attempt_number) AS attempt_number
-            FROM reminder_log_attempts
-            GROUP BY reminder_log_id
-        ) AS latest_attempt
-            ON latest_attempt.reminder_log_id = latest.reminder_log_id
-            AND latest_attempt.attempt_number = latest.attempt_number
+                attempts.reminder_log_id,
+                MAX(attempts.attempt_number) AS attempt_number
+            FROM reminder_log_attempts AS attempts
+            JOIN reminder_log AS candidate_log
+                ON candidate_log.id = attempts.reminder_log_id
+            JOIN scheduler_runs AS candidate_run
+                ON candidate_run.id = candidate_log.scheduler_run_id
+                AND candidate_run.run_type = 'automatic'
+                AND candidate_run.status = 'running'
+            WHERE candidate_log.channel = 'email'
+                AND candidate_log.status = 'pending'
+            GROUP BY attempts.reminder_log_id
+        ) AS latest_attempt ON latest_attempt.reminder_log_id = rl.id
+        JOIN reminder_log_attempts AS latest
+            ON latest.reminder_log_id = latest_attempt.reminder_log_id
+            AND latest.attempt_number = latest_attempt.attempt_number
         WHERE rl.channel = 'email'
             AND rl.status = 'pending'
             AND latest.status = 'pending'
@@ -5358,6 +5408,12 @@ def run_email_scheduler(
         reservation_started = monotonic()
 
         for item, rule, reason in skip_candidates:
+            if _is_terminal_skipped_occurrence(
+                existing_cycles,
+                item,
+                rule,
+            ):
+                continue
             scheduled_at = _scheduled_datetime_for(item, rule)
             if _record_email_processing_status(
                 cursor,
