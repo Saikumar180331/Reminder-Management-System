@@ -33,8 +33,10 @@ class FakeCursor:
         completed_today=0,
         stale_pending=None,
         latest_item_states=None,
+        app_email_enabled=0,
     ):
         self.stop_all = stop_all
+        self.app_email_enabled = app_email_enabled
         self.retry_candidates = retry_candidates or []
         self.completed_today = completed_today
         self.stale_pending = stale_pending or []
@@ -174,11 +176,17 @@ class FakeCursor:
             and "rl.item_record_id = %s" in sql
         ):
             channel = "email" if "rl.channel = 'email'" in sql else "slack"
+            scheduled_date = (
+                params[3]
+                if "and rl.scheduled_date = %s" in sql
+                else None
+            )
             record = self._find_matching_record(
                 params[0],
                 params[1],
                 params[2],
                 channel=channel,
+                scheduled_date=scheduled_date,
             )
             if record is None:
                 self.result = None
@@ -371,7 +379,7 @@ class FakeCursor:
             self.result = {
                 "timezone": "America/New_York",
                 "reminders_enabled": 1,
-                "email_enabled": 0,
+                "email_enabled": self.app_email_enabled,
             }
         elif "select timezone, reminders_enabled" in sql:
             self.result = {
@@ -443,7 +451,14 @@ class FakeCursor:
                 return record
         raise AssertionError(f"Unknown reminder record {reminder_id}")
 
-    def _find_matching_record(self, item_id, rule_id, cycle_id, channel="slack"):
+    def _find_matching_record(
+        self,
+        item_id,
+        rule_id,
+        cycle_id,
+        channel="slack",
+        scheduled_date=None,
+    ):
         rows = ([self.existing] if self.existing else []) + self.records_created
         return next((
             row for row in rows
@@ -451,6 +466,10 @@ class FakeCursor:
             and row.get("reminder_rule_id", 3) == rule_id
             and row.get("renewal_cycle_id") == cycle_id
             and row.get("channel", "slack") == channel
+            and (
+                scheduled_date is None
+                or row.get("scheduled_date") == scheduled_date
+            )
         ), None)
 
     def fetchone(self):
@@ -2681,6 +2700,120 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             for record in fake_cursor.records_created
         ))
         self.assertEqual(result["notificationsProcessed"], 2)
+
+    def test_historical_daily_skip_does_not_skip_later_daily_occurrence(self):
+        zone = ZoneInfo("America/New_York")
+        created_at = datetime(2026, 12, 22, 12, 57, tzinfo=zone)
+        items, _rules, templates, _due = due_reminders(
+            expiry_date=datetime(2026, 12, 31, 13, 0),
+            created_at=created_at,
+        )
+        item = items[0]
+        item.update({
+            "email_recipient_id": 19,
+            "email_recipient_status": "active",
+            "email_recipient_enabled": True,
+            "email_recipient_addresses": ["recipient@example.com"],
+            "email_recipient_email": "recipient@example.com",
+        })
+        daily_rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        three_month_rule = {
+            "id": 1,
+            "rule_code": "3_MONTHS",
+            "name": "3 Months Before",
+            "interval_unit": "months",
+            "interval_value": 3,
+        }
+        first_now = datetime(2026, 12, 22, 13, 1, tzinfo=zone)
+        next_day_now = datetime(2026, 12, 23, 13, 1, tzinfo=zone)
+        first_due = scheduler_model._expand_due_reminders(
+            [item],
+            [three_month_rule, daily_rule],
+            first_now,
+            "America/New_York",
+        )
+        next_day_due = scheduler_model._expand_due_reminders(
+            [item],
+            [three_month_rule, daily_rule],
+            next_day_now,
+            "America/New_York",
+        )
+        cursor = FakeCursor(app_email_enabled=1)
+        with patch.object(
+            scheduler_model,
+            "_get_connection",
+            return_value=FakeConnection(cursor),
+        ):
+            with patch.object(
+                scheduler_model,
+                "_get_due_reminders",
+                side_effect=[
+                    (
+                        items,
+                        [three_month_rule, daily_rule],
+                        templates,
+                        first_due,
+                    ),
+                    (
+                        items,
+                        [three_month_rule, daily_rule],
+                        templates,
+                        next_day_due,
+                    ),
+                ],
+            ):
+                first_result = scheduler_model.run_safe_scheduler(
+                    7,
+                    now=first_now,
+                )
+                self.assertFalse(any(
+                    record["scheduled_date"] == date(2026, 12, 23)
+                    for record in cursor.records_created
+                ))
+                self.assertEqual(
+                    first_result["successfulNotifications"],
+                    0,
+                )
+                scheduler_model.run_safe_scheduler(
+                    7,
+                    now=next_day_now,
+                )
+
+        statuses = {
+            (
+                record["channel"],
+                record["reminder_rule_id"],
+                record["scheduled_date"],
+            ): record["status"]
+            for record in cursor.records_created
+        }
+        self.assertEqual(
+            statuses[("slack", 1, date(2026, 9, 30))],
+            "skipped",
+        )
+        self.assertEqual(
+            statuses[("email", 4, date(2026, 12, 22))],
+            "skipped",
+        )
+        self.assertEqual(
+            statuses[("slack", 4, date(2026, 12, 22))],
+            "skipped",
+        )
+        self.assertEqual(
+            statuses.get(("email", 4, date(2026, 12, 23))),
+            "scheduled",
+            (statuses, cursor.records_created),
+        )
+        self.assertEqual(
+            statuses[("slack", 4, date(2026, 12, 23))],
+            "scheduled",
+        )
 
     def test_safe_processing_returns_paused_reminder_explanations(self):
         items, rules, templates, due = due_reminders()

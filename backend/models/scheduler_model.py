@@ -1791,11 +1791,11 @@ def run_safe_scheduler(admin_id, now=None):
             local_now_naive,
         )
         email_due_keys = {
-            (item["item_record_id"], rule["id"])
+            _reminder_status_key(item, rule)
             for item, rule in email_due
         }
         precreation_due_keys = {
-            (item["item_record_id"], rule["id"])
+            _reminder_status_key(item, rule)
             for item, rule in precreation_due
         }
 
@@ -1828,7 +1828,7 @@ def run_safe_scheduler(admin_id, now=None):
         if run_status != "paused":
             for item, rule in due:
                 scheduled_at = _scheduled_datetime_for(item, rule)
-                reminder_key = (item["item_record_id"], rule["id"])
+                reminder_key = _reminder_status_key(item, rule)
                 if reminder_key in precreation_due_keys:
                     for record_status in (
                         _record_email_processing_status,
@@ -1881,7 +1881,7 @@ def run_safe_scheduler(admin_id, now=None):
                     templates.get("email", {}),
                     app_settings["email_enabled"],
                 )
-                email_key = (item["item_record_id"], rule["id"])
+                email_key = _reminder_status_key(item, rule)
                 if email_reason is None and email_key in email_due_keys:
                     channels.append("email")
                 if (
@@ -1987,8 +1987,8 @@ def run_safe_scheduler(admin_id, now=None):
                     _skipped_slack_reminder(item, rule, paused_reason)
                 )
                 if (
-                    (item["item_record_id"], rule["id"]) in email_due_keys
-                    or (item["item_record_id"], rule["id"])
+                    _reminder_status_key(item, rule) in email_due_keys
+                    or _reminder_status_key(item, rule)
                     in precreation_due_keys
                 ):
                     if _record_email_processing_status(
