@@ -237,6 +237,140 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         ):
             self.assertIn(stage, output)
 
+    def test_creation_eligibility_compares_full_datetime_across_dst(self):
+        zone = ZoneInfo("America/New_York")
+        created_at = datetime(2026, 12, 21, 17, 2, tzinfo=zone)
+        item = {"created_at_timestamp": created_at.timestamp()}
+
+        self.assertTrue(scheduler_model._is_scheduled_before_item_creation(
+            item,
+            datetime(2026, 12, 21, 9, 0),
+            "America/New_York",
+        ))
+        self.assertTrue(scheduler_model._is_scheduled_before_item_creation(
+            item,
+            datetime(2026, 12, 20, 23, 59),
+            "America/New_York",
+        ))
+        self.assertFalse(scheduler_model._is_scheduled_before_item_creation(
+            item,
+            datetime(2026, 12, 21, 17, 2),
+            "America/New_York",
+        ))
+        self.assertFalse(scheduler_model._is_scheduled_before_item_creation(
+            item,
+            datetime(2026, 12, 21, 17, 3),
+            "America/New_York",
+        ))
+
+        fallback_creation = datetime(
+            2026, 11, 1, 1, 30, tzinfo=zone, fold=1
+        )
+        fallback_item = {
+            "created_at_timestamp": fallback_creation.timestamp(),
+        }
+        scheduled_first_fold = datetime(
+            2026, 11, 1, 1, 45, tzinfo=zone, fold=0
+        )
+        self.assertTrue(scheduler_model._is_scheduled_before_item_creation(
+            fallback_item,
+            scheduled_first_fold,
+            "America/New_York",
+        ))
+
+    def test_precreation_reminder_is_skipped_for_email(self):
+        zone = ZoneInfo("America/New_York")
+        item = dict(self.items[0])
+        item.update({
+            "expiry_date": datetime(2026, 12, 21, 20, 0),
+            "_scheduled_at": datetime(2026, 12, 21, 9, 0),
+            "created_at_timestamp": datetime(
+                2026, 12, 21, 17, 2, tzinfo=zone
+            ).timestamp(),
+        })
+        rule = self.rules[0]
+        result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
+            now=datetime(2026, 12, 21, 17, 3, tzinfo=zone),
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertIn(
+            "before the item was created",
+            cursor.records_created[0]["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_precreation_email_retry_is_terminal(self):
+        zone = ZoneInfo("America/New_York")
+        created_at_timestamp = datetime(
+            2026, 12, 1, 9, 30, tzinfo=zone
+        ).timestamp()
+        result, cursor, _connection, send, existing = self.run_email_retry(
+            ["recipient@example.com"],
+            ["recipient@example.com"],
+            created_at_timestamp=created_at_timestamp,
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertIn("before the item was created", existing["error_message"])
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_precreation_skip_is_terminal_to_automatic_recovery(self):
+        zone = ZoneInfo("America/New_York")
+        created_at = datetime(2026, 12, 21, 17, 2, tzinfo=zone)
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "created_at_timestamp": created_at.timestamp(),
+            "_scheduled_at": datetime(2026, 12, 21, 9, 0),
+        }
+        rule = {
+            "id": 3,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        key = scheduler_model._reminder_status_key(item, rule)
+        existing = {
+            key: {
+                "status": "skipped",
+                "attempt_count": 0,
+                "error_message": (
+                    scheduler_model.PRE_CREATION_REMINDER_SKIP_REASON
+                ),
+            }
+        }
+
+        slack_current, slack_missed = (
+            scheduler_model._partition_automatic_due_reminders(
+                [(item, rule)],
+                datetime(2026, 12, 21, 18, 0, tzinfo=zone),
+                existing,
+                "America/New_York",
+                timedelta(days=1),
+            )
+        )
+        email_current, email_missed = (
+            scheduler_model._partition_automatic_email_due_reminders(
+                [(item, rule)],
+                datetime(2026, 12, 21, 18, 0, tzinfo=zone),
+                existing,
+                "America/New_York",
+                timedelta(days=1),
+            )
+        )
+
+        self.assertEqual((slack_current, slack_missed), ([], []))
+        self.assertEqual((email_current, email_missed), ([], []))
+        self.assertTrue(scheduler_model._is_terminal_skipped_reminder(
+            existing[key]
+        ))
+
     def run_email_scheduler(
         self,
         *,
@@ -319,6 +453,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         *,
         send_result=None,
         snapshot_company_id=3,
+        created_at_timestamp=None,
     ):
         existing = {
             "id": 42,
@@ -345,6 +480,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "renewal_cycle_id": "cycle-1",
             "scheduled_date": date(2026, 12, 1),
             "scheduled_time": time(9, 0),
+            "created_at_timestamp": created_at_timestamp,
             "timezone_snapshot": "America/New_York",
             "retry_count": 1,
             "message_snapshot": json.dumps(snapshot),
@@ -431,6 +567,12 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
     def test_expiry_datetime_blocks_delivery_at_the_expiry_in_both_runs(self):
         item = dict(self.items[0])
         item["expiry_date"] = datetime(2026, 12, 1, 9, 0)
+        item["created_at_timestamp"] = datetime(
+            2026,
+            1,
+            1,
+            tzinfo=ZoneInfo("America/New_York"),
+        ).timestamp()
         self.templates["email"]["subject"] = (
             "Subject: {reminder_interval}"
         )

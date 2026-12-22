@@ -230,10 +230,13 @@ class FakeCursor:
         elif (
             "update reminder_log" in sql
             and "where id = %s and status = 'retrying'" in sql
-            and "status = 'failed'" in sql
+            and ("status = 'failed'" in sql or "status = 'skipped'" in sql)
         ):
             record = self._find_record(params[1])
-            record.update({"status": "failed", "error_message": params[0]})
+            record.update({
+                "status": "skipped" if "status = 'skipped'" in sql else "failed",
+                "error_message": params[0],
+            })
         elif (
             "update reminder_log" in sql
             and "status = 'pending'" in sql
@@ -582,7 +585,15 @@ def due_reminders(
     slack_user_id=None,
     expiry_date=datetime(2026, 12, 1, 9, 0, 1),
     default_channel="CDEFAULT",
+    created_at=None,
 ):
+    if created_at is None:
+        created_at = datetime(
+            2026,
+            11,
+            1,
+            tzinfo=ZoneInfo("America/New_York"),
+        )
     item = {
         "item_record_id": 11,
         "item_id": "CERT-11",
@@ -591,12 +602,7 @@ def due_reminders(
         "company_name": "NextGen Solutions Corporation",
         "employee_id": employee_id,
         "expiry_date": expiry_date,
-        "created_at_timestamp": datetime(
-            2026,
-            11,
-            1,
-            tzinfo=ZoneInfo("America/New_York"),
-        ).timestamp(),
+        "created_at_timestamp": created_at.timestamp(),
         "employee_name": "Example Employee",
         "recipient_id": recipient_id,
         "recipient_status": recipient_status,
@@ -714,6 +720,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         slack_user_id=None,
         expiry_date=datetime(2026, 12, 1, 9, 0, 1),
         default_channel="CDEFAULT",
+        created_at=None,
     ):
         fake_cursor = FakeCursor(
             stop_all=stop_all,
@@ -749,6 +756,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                         slack_recipient_id=slack_recipient_id,
                         slack_user_id=slack_user_id,
                         expiry_date=expiry_date,
+                        created_at=created_at,
                     ),
                 ) as due_query:
                     with patch.object(
@@ -810,6 +818,57 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             attempt_details["provider_message_id"],
             "1712345678.000001",
         )
+
+    def test_precreation_reminder_is_skipped_for_slack(self):
+        zone = ZoneInfo("America/New_York")
+        created_at = datetime(2026, 12, 21, 17, 2, tzinfo=zone)
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=datetime(2026, 12, 21, 17, 3, tzinfo=zone),
+            expiry_date=datetime(2026, 12, 21, 20, 0),
+            created_at=created_at,
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertIn(
+            "before the item was created",
+            cursor.records_created[0]["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_precreation_slack_retry_is_terminal(self):
+        zone = ZoneInfo("America/New_York")
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "slack",
+            "status": "retrying",
+            "retry_count": 1,
+        }
+        candidate = retry_reminder(
+            existing=existing,
+            attempted_at=datetime(2026, 12, 1, 8, 50),
+        )
+        candidate["created_at_timestamp"] = datetime(
+            2026, 12, 1, 9, 30, tzinfo=zone
+        ).timestamp()
+        candidate["expiry_date"] = datetime(2026, 12, 2, 9, 0)
+
+        result, _cursor, send = self.run_scheduler(
+            existing=existing,
+            retry_candidates=[candidate],
+            run_type="automatic",
+            include_new_due=False,
+            now=datetime(2026, 12, 1, 9, 0, tzinfo=zone),
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertIn("before the item was created", existing["error_message"])
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
 
     def test_expiry_between_reservation_and_provider_prevents_slack_delivery(self):
         zone = ZoneInfo("America/New_York")
@@ -2366,6 +2425,40 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(slack_record["status"], "skipped")
         send.assert_not_called()
 
+    def test_safe_processing_marks_precreation_email_and_slack_as_skipped(self):
+        zone = ZoneInfo("America/New_York")
+        items, rules, templates, due = due_reminders(
+            expiry_date=datetime(2026, 12, 1, 20, 0),
+            created_at=datetime(2026, 12, 1, 17, 2, tzinfo=zone),
+        )
+        fake_cursor = FakeCursor()
+        with patch.object(
+            scheduler_model,
+            "_get_connection",
+            return_value=FakeConnection(fake_cursor),
+        ):
+            with patch.object(
+                scheduler_model,
+                "_get_due_reminders",
+                return_value=(items, rules, templates, due),
+            ):
+                result = scheduler_model.run_safe_scheduler(
+                    7,
+                    now=datetime(2026, 12, 1, 17, 3, tzinfo=zone),
+                )
+
+        self.assertEqual(len(fake_cursor.records_created), 2)
+        self.assertEqual(
+            {record["channel"] for record in fake_cursor.records_created},
+            {"email", "slack"},
+        )
+        self.assertTrue(all(
+            record["status"] == "skipped"
+            and "before the item was created" in record["error_message"]
+            for record in fake_cursor.records_created
+        ))
+        self.assertEqual(result["notificationsProcessed"], 2)
+
     def test_safe_processing_returns_paused_reminder_explanations(self):
         items, rules, templates, due = due_reminders()
         fake_cursor = FakeCursor(stop_all=True)
@@ -2690,6 +2783,12 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         result, cursor, send = self.run_scheduler(
             run_type="automatic",
             expiry_date=datetime(2026, 7, 3, 9, 0, 1),
+            created_at=datetime(
+                2026,
+                1,
+                1,
+                tzinfo=ZoneInfo("America/New_York"),
+            ),
             now=datetime(2026, 7, 3, 13, 0, tzinfo=timezone.utc),
         )
 
