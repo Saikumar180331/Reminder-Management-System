@@ -8,6 +8,7 @@ import mysql.connector
 
 from database import get_db_connection
 from models.activity_log_model import record_activity
+from models.date_time_utils import as_local_datetime
 
 
 class DatabaseUnavailableError(Exception):
@@ -411,11 +412,19 @@ def update_item(
             "issue_date": issue_date,
             "expiry_date": expiry_date,
         }
+
+        def field_changed(field, new_value):
+            old_value = existing_item.get(field)
+            if field in {"issue_date", "expiry_date"}:
+                return as_local_datetime(old_value) != as_local_datetime(new_value)
+            return old_value != new_value
+
         changed_fields = [
             field
             for field, value in updated_fields.items()
-            if existing_item.get(field) != value
+            if field_changed(field, value)
         ]
+        expiry_schedule_changed = "expiry_date" in changed_fields
 
         _require_company(cursor, company_id)
         _require_employee(cursor, employee_id)
@@ -423,7 +432,7 @@ def update_item(
         if (
             employee_id != existing_item["employee_id"]
             or company_id != existing_item.get("company_id")
-            or expiry_date != existing_item["expiry_date"]
+            or expiry_schedule_changed
         ):
             renewal_cycle_id = str(uuid.uuid4())
 
@@ -452,6 +461,9 @@ def update_item(
         )
         updated_item = _fetch_item(cursor, item_id)
         if changed_fields:
+            activity_details = {"changed_fields": changed_fields}
+            if expiry_schedule_changed:
+                activity_details["expiry_schedule_changed"] = True
             record_activity(
                 cursor,
                 admin_id,
@@ -462,7 +474,7 @@ def update_item(
                 entity_id=updated_item["item_id"],
                 employee_id=employee_id,
                 item_record_id=item_id,
-                details={"changed_fields": changed_fields},
+                details=activity_details,
             )
         connection.commit()
         return updated_item

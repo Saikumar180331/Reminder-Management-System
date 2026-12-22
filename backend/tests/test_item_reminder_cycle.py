@@ -1,7 +1,7 @@
 import os
 import unittest
 import uuid
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import Mock, patch
 
 
@@ -98,7 +98,10 @@ class ItemReminderCycleTests(unittest.TestCase):
                 side_effect=[existing, updated],
             ):
                 with patch.object(item_model, "_require_employee"):
-                    with patch.object(item_model, "record_activity"):
+                    with patch.object(
+                        item_model,
+                        "record_activity",
+                    ) as record_activity:
                         item_model.update_item(
                             11,
                             "Certificate",
@@ -109,6 +112,7 @@ class ItemReminderCycleTests(unittest.TestCase):
                             expiry_date or existing["expiry_date"],
                             admin_id=7,
                         )
+        self.record_activity = record_activity
         return cursor, connection
 
     def test_expiry_date_change_creates_a_new_cycle_id(self):
@@ -162,6 +166,64 @@ class ItemReminderCycleTests(unittest.TestCase):
         cursor, _connection = self.update_item(existing, updated)
 
         self.assertIsNone(cursor.execute.call_args.args[1][6])
+
+    def test_serialized_unchanged_expiry_does_not_reset_schedule(self):
+        existing = item_record("2026-12-01T00:00:00")
+        updated = item_record(date(2026, 12, 1))
+
+        with patch.object(item_model.uuid, "uuid4") as generate_cycle:
+            self.update_item(existing, updated)
+
+        generate_cycle.assert_not_called()
+        self.record_activity.assert_not_called()
+
+    def test_unrelated_item_edit_does_not_mark_expiry_schedule_changed(self):
+        existing = item_record(date(2026, 12, 1))
+        existing["item_name"] = "Old name"
+        updated = item_record(date(2026, 12, 1))
+
+        with patch.object(item_model.uuid, "uuid4") as generate_cycle:
+            self.update_item(existing, updated)
+
+        generate_cycle.assert_not_called()
+        details = self.record_activity.call_args.kwargs["details"]
+        self.assertEqual(details["changed_fields"], ["item_name"])
+        self.assertNotIn("expiry_schedule_changed", details)
+
+    def test_expiry_schedule_edit_marks_activity(self):
+        existing = item_record(date(2026, 12, 1))
+        updated = item_record(date(2027, 1, 1))
+
+        self.update_item(existing, updated, expiry_date=date(2027, 1, 1))
+
+        details = self.record_activity.call_args.kwargs["details"]
+        self.assertTrue(details["expiry_schedule_changed"])
+
+    def test_expiry_time_edit_marks_activity(self):
+        existing = item_record(datetime(2026, 12, 1, 10, 30))
+        updated = item_record(datetime(2026, 12, 1, 11, 30))
+
+        self.update_item(
+            existing,
+            updated,
+            expiry_date=datetime(2026, 12, 1, 11, 30),
+        )
+
+        details = self.record_activity.call_args.kwargs["details"]
+        self.assertTrue(details["expiry_schedule_changed"])
+
+    def test_expiry_date_and_time_edit_together_marks_activity(self):
+        existing = item_record(datetime(2026, 12, 1, 10, 30))
+        updated = item_record(datetime(2027, 1, 1, 11, 30))
+
+        self.update_item(
+            existing,
+            updated,
+            expiry_date=datetime(2027, 1, 1, 11, 30),
+        )
+
+        details = self.record_activity.call_args.kwargs["details"]
+        self.assertTrue(details["expiry_schedule_changed"])
 
 
 if __name__ == "__main__":

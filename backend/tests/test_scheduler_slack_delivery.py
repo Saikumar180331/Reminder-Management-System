@@ -32,11 +32,13 @@ class FakeCursor:
         retry_candidates=None,
         completed_today=0,
         stale_pending=None,
+        latest_item_states=None,
     ):
         self.stop_all = stop_all
         self.retry_candidates = retry_candidates or []
         self.completed_today = completed_today
         self.stale_pending = stale_pending or []
+        self.latest_item_states = latest_item_states or {}
         if existing is None and self.stale_pending:
             pending = self.stale_pending[0]
             existing = {
@@ -72,6 +74,19 @@ class FakeCursor:
         self.rowcount = 1
         if "from reminder_log as rl" in sql and "rl.status = 'retrying'" in sql:
             self.result = self.retry_candidates
+        elif (
+            "from items as i" in sql
+            and "where i.id = %s" in sql
+            and "expiry_schedule_changed_timestamp" in sql
+        ):
+            self.result = self.latest_item_states.get(
+                params[0],
+                {
+                    "expiry_date": datetime(2099, 1, 1),
+                    "created_at_timestamp": 0,
+                    "expiry_schedule_changed_timestamp": None,
+                },
+            )
         elif (
             "from reminder_log as rl" in sql
             and "latest.id as attempt_id" in sql
@@ -586,6 +601,7 @@ def due_reminders(
     expiry_date=datetime(2026, 12, 1, 9, 0, 1),
     default_channel="CDEFAULT",
     created_at=None,
+    expiry_schedule_changed_timestamp=None,
 ):
     if created_at is None:
         created_at = datetime(
@@ -603,6 +619,9 @@ def due_reminders(
         "employee_id": employee_id,
         "expiry_date": expiry_date,
         "created_at_timestamp": created_at.timestamp(),
+        "expiry_schedule_changed_timestamp": (
+            expiry_schedule_changed_timestamp
+        ),
         "employee_name": "Example Employee",
         "recipient_id": recipient_id,
         "recipient_status": recipient_status,
@@ -721,7 +740,35 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         expiry_date=datetime(2026, 12, 1, 9, 0, 1),
         default_channel="CDEFAULT",
         created_at=None,
+        expiry_schedule_changed_timestamp=None,
+        scheduled_at=None,
+        latest_item_state=None,
     ):
+        due_data = due_reminders(
+            recipient_status=item_status,
+            slack_recipient_status=slack_recipient_status,
+            slack_recipient_enabled=slack_recipient_enabled,
+            slack_channel=slack_channel,
+            template_enabled=template_enabled,
+            employee_id=employee_id,
+            recipient_id=recipient_id,
+            slack_recipient_id=slack_recipient_id,
+            slack_user_id=slack_user_id,
+            expiry_date=expiry_date,
+            created_at=created_at,
+            expiry_schedule_changed_timestamp=(
+                expiry_schedule_changed_timestamp
+            ),
+        )
+        if scheduled_at is not None:
+            item = due_data[0][0]
+            item["_scheduled_at"] = scheduled_at
+            rule = due_data[1][0]
+            rule.update({
+                "rule_code": "DAILY",
+                "interval_value": 1,
+            })
+            due_data = (*due_data[:3], [(item, rule)])
         fake_cursor = FakeCursor(
             stop_all=stop_all,
             existing=existing,
@@ -730,6 +777,32 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             completed_today=completed_today,
             stale_pending=stale_pending,
         )
+        item = due_data[0][0]
+        item_state = {
+            "expiry_date": item["expiry_date"],
+            "created_at_timestamp": item["created_at_timestamp"],
+            "expiry_schedule_changed_timestamp": item.get(
+                "expiry_schedule_changed_timestamp"
+            ),
+        }
+        if latest_item_state is not None:
+            item_state.update(latest_item_state)
+        fake_cursor.latest_item_states[item["item_record_id"]] = item_state
+        for candidate in retry_candidates or []:
+            fake_cursor.latest_item_states[candidate["item_record_id"]] = {
+                "expiry_date": candidate.get("expiry_date"),
+                "created_at_timestamp": candidate.get(
+                    "created_at_timestamp"
+                ),
+                "expiry_schedule_changed_timestamp": candidate.get(
+                    "expiry_schedule_changed_timestamp"
+                ),
+            }
+        if latest_item_state is not None:
+            for candidate in retry_candidates or []:
+                fake_cursor.latest_item_states[
+                    candidate["item_record_id"]
+                ].update(latest_item_state)
         fake_connection = FakeConnection(fake_cursor)
         with patch.dict(os.environ, {
             "SLACK_ENABLED": str(slack_enabled).lower(),
@@ -745,19 +818,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 with patch.object(
                     scheduler_model,
                     "_get_due_reminders",
-                    return_value=due_reminders(
-                        recipient_status=item_status,
-                        slack_recipient_status=slack_recipient_status,
-                        slack_recipient_enabled=slack_recipient_enabled,
-                        slack_channel=slack_channel,
-                        template_enabled=template_enabled,
-                        employee_id=employee_id,
-                        recipient_id=recipient_id,
-                        slack_recipient_id=slack_recipient_id,
-                        slack_user_id=slack_user_id,
-                        expiry_date=expiry_date,
-                        created_at=created_at,
-                    ),
+                    return_value=due_data,
                 ) as due_query:
                     with patch.object(
                         scheduler_model,
@@ -837,6 +898,84 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["successfulNotifications"], 0)
         send.assert_not_called()
 
+    def test_reminder_before_expiry_schedule_change_is_skipped_for_slack(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=datetime(2026, 12, 22, 11, 0, tzinfo=zone),
+            expiry_date=datetime(2026, 12, 31, 9, 0, 1),
+            expiry_schedule_changed_timestamp=datetime(
+                2026, 12, 22, 10, 30, tzinfo=zone
+            ).timestamp(),
+            scheduled_at=datetime(2026, 12, 22, 9, 0),
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertIn(
+            "expiry schedule was last changed",
+            cursor.records_created[0]["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_schedule_change_after_due_lookup_blocks_slack_before_provider(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=datetime(2026, 12, 22, 11, 0, tzinfo=zone),
+            expiry_date=datetime(2026, 12, 31, 9, 0, 1),
+            expiry_schedule_changed_timestamp=datetime(
+                2026, 12, 21, 10, 0, tzinfo=zone
+            ).timestamp(),
+            scheduled_at=datetime(2026, 12, 22, 9, 0),
+            latest_item_state={
+                "expiry_schedule_changed_timestamp": datetime(
+                    2026, 12, 22, 10, 30, tzinfo=zone
+                ).timestamp(),
+            },
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertTrue(any(
+            "from items as i" in query
+            and "expiry_schedule_changed_timestamp" in query
+            for query in cursor.queries
+        ))
+        send.assert_not_called()
+
+    def test_slack_delivers_next_daily_reminder_after_schedule_change(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=datetime(2026, 12, 23, 10, 0, tzinfo=zone),
+            expiry_date=datetime(2026, 12, 31, 9, 0, 1),
+            expiry_schedule_changed_timestamp=datetime(
+                2026, 12, 22, 10, 30, tzinfo=zone
+            ).timestamp(),
+            scheduled_at=datetime(2026, 12, 23, 9, 0),
+        )
+
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(cursor.records_created[0]["status"], "sent")
+        send.assert_called_once()
+
+    def test_expiry_time_changed_after_occurrence_skips_slack_reminder(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=datetime(2026, 12, 22, 11, 19, tzinfo=zone),
+            expiry_date=datetime(2026, 12, 31, 10, 30),
+            expiry_schedule_changed_timestamp=datetime(
+                2026, 12, 22, 11, 0, tzinfo=zone
+            ).timestamp(),
+            scheduled_at=datetime(2026, 12, 22, 10, 30),
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
     def test_precreation_slack_retry_is_terminal(self):
         zone = ZoneInfo("America/New_York")
         existing = {
@@ -867,6 +1006,82 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
 
         self.assertEqual(existing["status"], "skipped")
         self.assertIn("before the item was created", existing["error_message"])
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_slack_retry_before_expiry_schedule_change_is_terminal(self):
+        zone = ZoneInfo("America/New_York")
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "slack",
+            "status": "retrying",
+            "retry_count": 1,
+        }
+        candidate = retry_reminder(
+            existing=existing,
+            attempted_at=datetime(2026, 12, 1, 8, 50),
+        )
+        candidate["expiry_schedule_changed_timestamp"] = datetime(
+            2026, 12, 1, 0, 1, tzinfo=zone
+        ).timestamp()
+
+        result, _cursor, send = self.run_scheduler(
+            existing=existing,
+            retry_candidates=[candidate],
+            run_type="automatic",
+            include_new_due=False,
+            now=datetime(2026, 12, 1, 9, 0, tzinfo=zone),
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertIn(
+            "expiry schedule was last changed",
+            existing["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_schedule_change_after_slack_retry_lookup_blocks_provider(self):
+        zone = ZoneInfo("America/New_York")
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "slack",
+            "status": "retrying",
+            "retry_count": 1,
+        }
+        candidate = retry_reminder(
+            existing=existing,
+            attempted_at=datetime(2026, 12, 1, 8, 50),
+        )
+        candidate.update({
+            "created_at_timestamp": datetime(
+                2025, 1, 1, tzinfo=zone
+            ).timestamp(),
+            "expiry_schedule_changed_timestamp": datetime(
+                2026, 11, 30, 10, 0, tzinfo=zone
+            ).timestamp(),
+        })
+
+        result, _cursor, send = self.run_scheduler(
+            existing=existing,
+            retry_candidates=[candidate],
+            run_type="automatic",
+            include_new_due=False,
+            now=datetime(2026, 12, 1, 9, 0, tzinfo=zone),
+            latest_item_state={
+                "expiry_schedule_changed_timestamp": datetime(
+                    2026, 12, 1, 0, 1, tzinfo=zone
+                ).timestamp(),
+            },
+        )
+
+        self.assertEqual(existing["status"], "skipped")
         self.assertEqual(result["successfulNotifications"], 0)
         send.assert_not_called()
 
@@ -2242,10 +2457,18 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertIn("sr.company_id = i.company_id", due_query)
         self.assertIn("sr.item_record_id = i.id", due_query)
         self.assertIn("sr.slack_channel", due_query)
+        self.assertIn(
+            "expiry_schedule_changed_timestamp",
+            due_query,
+        )
 
         retry_cursor = QuerySequenceCursor([[]])
         scheduler_model._get_slack_retry_candidates(retry_cursor)
         retry_query = retry_cursor.queries[0]
+        self.assertIn(
+            "expiry_schedule_changed_timestamp",
+            retry_query,
+        )
         self.assertIn("r.id = rl.recipient_id", retry_query)
         self.assertIn("r.company_id = i.company_id", retry_query)
         self.assertIn("r.item_record_id = i.id", retry_query)

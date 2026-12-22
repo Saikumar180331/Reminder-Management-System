@@ -278,6 +278,33 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
         ))
 
+    def test_schedule_change_eligibility_compares_dst_instants(self):
+        zone = ZoneInfo("America/New_York")
+        changed_at = datetime(
+            2026, 11, 1, 1, 30, tzinfo=zone, fold=1
+        )
+        item = {
+            "created_at_timestamp": datetime(
+                2026, 1, 1, tzinfo=zone
+            ).timestamp(),
+            "expiry_schedule_changed_timestamp": changed_at.timestamp(),
+        }
+
+        self.assertTrue(
+            scheduler_model._is_scheduled_before_item_schedule_established(
+                item,
+                datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0),
+                "America/New_York",
+            )
+        )
+        self.assertFalse(
+            scheduler_model._is_scheduled_before_item_schedule_established(
+                item,
+                datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=1),
+                "America/New_York",
+            )
+        )
+
     def test_precreation_reminder_is_skipped_for_email(self):
         zone = ZoneInfo("America/New_York")
         item = dict(self.items[0])
@@ -303,6 +330,110 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["successfulNotifications"], 0)
         send.assert_not_called()
 
+    def test_schedule_change_after_retry_lookup_blocks_email_before_provider(self):
+        zone = ZoneInfo("America/New_York")
+        result, cursor, _connection, send, existing = self.run_email_retry(
+            ["recipient@example.com"],
+            ["recipient@example.com"],
+            created_at_timestamp=datetime(
+                2025, 1, 1, tzinfo=zone
+            ).timestamp(),
+            expiry_schedule_changed_timestamp=datetime(
+                2026, 12, 1, 8, 0, tzinfo=zone
+            ).timestamp(),
+            latest_item_state={
+                "expiry_schedule_changed_timestamp": datetime(
+                    2026, 12, 1, 9, 30, tzinfo=zone
+                ).timestamp(),
+            },
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertTrue(any(
+            "from items as i" in query
+            and "expiry_schedule_changed_timestamp" in query
+            for query in cursor.queries
+        ))
+        send.assert_not_called()
+
+    def test_reminder_before_expiry_schedule_change_is_skipped_for_email(self):
+        zone = ZoneInfo("America/New_York")
+        item = dict(self.items[0])
+        item.update({
+            "expiry_date": datetime(2026, 12, 31, 9, 0, 1),
+            "_scheduled_at": datetime(2026, 12, 22, 9, 0),
+            "expiry_schedule_changed_timestamp": datetime(
+                2026, 12, 22, 10, 30, tzinfo=zone
+            ).timestamp(),
+        })
+        rule = dict(self.rules[0], rule_code="DAILY", interval_value=1)
+        result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
+            now=datetime(2026, 12, 22, 11, 0, tzinfo=zone),
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertIn(
+            "expiry schedule was last changed",
+            cursor.records_created[0]["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_schedule_change_after_due_lookup_blocks_email_before_provider(self):
+        zone = ZoneInfo("America/New_York")
+        item = dict(self.items[0])
+        item.update({
+            "expiry_date": datetime(2026, 12, 31, 9, 0, 1),
+            "_scheduled_at": datetime(2026, 12, 22, 9, 0),
+            "expiry_schedule_changed_timestamp": datetime(
+                2026, 12, 21, 10, 0, tzinfo=zone
+            ).timestamp(),
+        })
+        rule = dict(self.rules[0], rule_code="DAILY", interval_value=1)
+        result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
+            now=datetime(2026, 12, 22, 11, 0, tzinfo=zone),
+            latest_item_state={
+                "expiry_schedule_changed_timestamp": datetime(
+                    2026, 12, 22, 10, 30, tzinfo=zone
+                ).timestamp(),
+            },
+        )
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertTrue(any(
+            "from items as i" in query
+            and "expiry_schedule_changed_timestamp" in query
+            for query in cursor.queries
+        ))
+        send.assert_not_called()
+
+    def test_email_delivers_next_daily_reminder_after_schedule_change(self):
+        zone = ZoneInfo("America/New_York")
+        item = dict(self.items[0])
+        item.update({
+            "expiry_date": datetime(2026, 12, 31, 9, 0, 1),
+            "_scheduled_at": datetime(2026, 12, 23, 9, 0),
+            "expiry_schedule_changed_timestamp": datetime(
+                2026, 12, 22, 10, 30, tzinfo=zone
+            ).timestamp(),
+        })
+        rule = dict(self.rules[0], rule_code="DAILY", interval_value=1)
+        result, cursor, _connection, send = self.run_email_scheduler(
+            items=[item],
+            due=[(item, rule)],
+            now=datetime(2026, 12, 23, 10, 0, tzinfo=zone),
+        )
+
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(cursor.records_created[0]["status"], "sent")
+        send.assert_called_once()
+
     def test_precreation_email_retry_is_terminal(self):
         zone = ZoneInfo("America/New_York")
         created_at_timestamp = datetime(
@@ -319,13 +450,34 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["successfulNotifications"], 0)
         send.assert_not_called()
 
+    def test_email_retry_before_expiry_schedule_change_is_terminal(self):
+        zone = ZoneInfo("America/New_York")
+        result, _cursor, _connection, send, existing = self.run_email_retry(
+            ["recipient@example.com"],
+            ["recipient@example.com"],
+            expiry_schedule_changed_timestamp=datetime(
+                2026, 12, 1, 9, 30, tzinfo=zone
+            ).timestamp(),
+        )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertIn(
+            "expiry schedule was last changed",
+            existing["error_message"],
+        )
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
     def test_precreation_skip_is_terminal_to_automatic_recovery(self):
         zone = ZoneInfo("America/New_York")
-        created_at = datetime(2026, 12, 21, 17, 2, tzinfo=zone)
+        created_at = datetime(2026, 12, 20, 17, 2, tzinfo=zone)
         item = {
             "item_record_id": 11,
             "renewal_cycle_id": "cycle-1",
             "created_at_timestamp": created_at.timestamp(),
+            "expiry_schedule_changed_timestamp": datetime(
+                2026, 12, 21, 10, 0, tzinfo=zone
+            ).timestamp(),
             "_scheduled_at": datetime(2026, 12, 21, 9, 0),
         }
         rule = {
@@ -383,6 +535,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         send_result=None,
         run_type="automatic",
         now=None,
+        latest_item_state=None,
     ):
         cursor = EmailFakeCursor(
             app_email_enabled=app_email_enabled,
@@ -393,6 +546,18 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         connection = CommitRecordingConnection(cursor)
         selected_items = self.items if items is None else items
         selected_due = self.due if due is None else due
+        latest_items = list(selected_items)
+        latest_items.extend(retry_candidates or [])
+        for item in latest_items:
+            cursor.latest_item_states[item["item_record_id"]] = {
+                "expiry_date": item.get("expiry_date"),
+                "created_at_timestamp": item.get("created_at_timestamp"),
+                "expiry_schedule_changed_timestamp": item.get(
+                    "expiry_schedule_changed_timestamp"
+                ),
+            }
+        if latest_item_state is not None:
+            cursor.latest_item_states[11].update(latest_item_state)
         with (
             patch.object(
                 scheduler_model,
@@ -454,6 +619,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         send_result=None,
         snapshot_company_id=3,
         created_at_timestamp=None,
+        expiry_schedule_changed_timestamp=None,
+        latest_item_state=None,
     ):
         existing = {
             "id": 42,
@@ -481,6 +648,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "scheduled_date": date(2026, 12, 1),
             "scheduled_time": time(9, 0),
             "created_at_timestamp": created_at_timestamp,
+            "expiry_schedule_changed_timestamp": (
+                expiry_schedule_changed_timestamp
+            ),
             "timezone_snapshot": "America/New_York",
             "retry_count": 1,
             "message_snapshot": json.dumps(snapshot),
@@ -504,6 +674,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             existing=existing,
             retry_candidates=[candidate],
             send_result=send_result,
+            latest_item_state=latest_item_state,
         ) + (existing,)
 
     @staticmethod
@@ -563,6 +734,44 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
         codes = [rule["rule_code"] for _, rule in due]
         self.assertEqual(codes, [])
+
+    def test_due_and_retry_queries_load_expiry_schedule_change_timestamp(self):
+        item = {
+            "item_record_id": 11,
+            "item_id": "CERT-11",
+            "item_name": "Certificate",
+            "expiry_date": datetime(2027, 1, 1, 9, 0),
+            "created_at_timestamp": datetime(
+                2026, 1, 1, tzinfo=ZoneInfo("America/New_York")
+            ).timestamp(),
+        }
+        due_cursor = QuerySequenceCursor([
+            self.reminder_rules(),
+            [item],
+            [{"channel": "email", "enabled": 1, "subject": "", "body": ""}],
+        ])
+        scheduler_model._get_due_reminders(
+            due_cursor,
+            datetime(2026, 12, 1, 9, 0),
+            "America/New_York",
+            include_email_recipients=False,
+        )
+        self.assertIn(
+            "expiry_schedule_changed_timestamp",
+            due_cursor.queries[1],
+        )
+        self.assertIn("json_contains_path", due_cursor.queries[1])
+        self.assertIn(
+            "max(unix_timestamp(schedule_change.created_at))",
+            due_cursor.queries[1],
+        )
+
+        retry_cursor = QuerySequenceCursor([[]])
+        scheduler_model._get_email_retry_candidates(retry_cursor)
+        self.assertIn(
+            "expiry_schedule_changed_timestamp",
+            retry_cursor.queries[0],
+        )
 
     def test_expiry_datetime_blocks_delivery_at_the_expiry_in_both_runs(self):
         item = dict(self.items[0])

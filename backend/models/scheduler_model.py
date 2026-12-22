@@ -83,7 +83,8 @@ ITEM_EXPIRED_BEFORE_DELIVERY = (
     "Notification cancelled because the item expired before provider delivery."
 )
 PRE_CREATION_REMINDER_SKIP_REASON = (
-    "Skipped because the reminder was scheduled before the item was created."
+    "Skipped because the reminder was scheduled before the item was created "
+    "or its expiry schedule was last changed."
 )
 
 SUPPORTED_REMINDER_RULE_CODES = frozenset({
@@ -258,24 +259,53 @@ def _datetime_utc(value, timezone_name):
     return value.astimezone(timezone.utc)
 
 
-def _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
+def _numeric_utc_timestamp(value, field_name):
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise TypeError(f"{field_name} must be a numeric UTC timestamp.")
+    return datetime.fromtimestamp(float(value), timezone.utc)
+
+
+def _item_created_at_utc(item, timezone_name):
     created_at_timestamp = item.get("created_at_timestamp")
     if created_at_timestamp is not None:
-        if isinstance(created_at_timestamp, bool) or not isinstance(
+        return _numeric_utc_timestamp(
             created_at_timestamp,
-            (int, float, Decimal),
-        ):
-            raise TypeError("created_at_timestamp must be a numeric UTC timestamp.")
-        created_at_utc = datetime.fromtimestamp(
-            float(created_at_timestamp),
-            timezone.utc,
+            "created_at_timestamp",
         )
-    else:
-        created_at = item.get("created_at")
-        if created_at is None:
-            return False
-        created_at_utc = _datetime_utc(created_at, timezone_name)
-    return _datetime_utc(scheduled_at, timezone_name) < created_at_utc
+    created_at = item.get("created_at")
+    return (
+        _datetime_utc(created_at, timezone_name)
+        if created_at is not None
+        else None
+    )
+
+
+def _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
+    created_at_utc = _item_created_at_utc(item, timezone_name)
+    return created_at_utc is not None and (
+        _datetime_utc(scheduled_at, timezone_name) < created_at_utc
+    )
+
+
+def _is_scheduled_before_item_schedule_established(
+    item,
+    scheduled_at,
+    timezone_name,
+):
+    established_at = _item_created_at_utc(item, timezone_name)
+    schedule_changed_timestamp = item.get(
+        "expiry_schedule_changed_timestamp"
+    )
+    if schedule_changed_timestamp is not None:
+        schedule_changed_at = _numeric_utc_timestamp(
+            schedule_changed_timestamp,
+            "expiry_schedule_changed_timestamp",
+        )
+        if established_at is None or schedule_changed_at > established_at:
+            established_at = schedule_changed_at
+    return established_at is not None and (
+        _datetime_utc(scheduled_at, timezone_name) < established_at
+    )
 
 
 def _scheduler_now_utc(now, timezone_name):
@@ -317,7 +347,7 @@ def _expand_due_reminders(
 
 
 def _is_rule_scheduled_after_item_creation(item, rule, timezone_name):
-    return not _is_scheduled_before_item_creation(
+    return not _is_scheduled_before_item_schedule_established(
         item,
         _scheduled_datetime_for(item, rule),
         timezone_name,
@@ -478,7 +508,7 @@ def get_scheduler_status():
     cursor = connection.cursor(dictionary=True)
     try:
         cursor.execute(
-            """
+            f"""
             SELECT
                 ss.enabled,
                 ss.execution_time,
@@ -633,6 +663,37 @@ def _max_expiry_datetime(now, rules):
                 now + timedelta(days=int(rule["interval_value"])),
             )
     return horizon
+
+
+_EXPIRY_SCHEDULE_CHANGED_TIMESTAMP_SQL = """
+(
+    SELECT MAX(UNIX_TIMESTAMP(schedule_change.created_at))
+    FROM activity_logs AS schedule_change
+    WHERE schedule_change.item_record_id = i.id
+        AND schedule_change.category = 'Items'
+        AND schedule_change.action = 'Item Updated'
+        AND JSON_CONTAINS_PATH(
+            schedule_change.details,
+            'one',
+            '$.expiry_schedule_changed'
+        ) = 1
+) AS expiry_schedule_changed_timestamp
+"""
+
+
+def _get_latest_item_schedule_state(cursor, item_record_id):
+    cursor.execute(
+        f"""
+        SELECT
+            i.expiry_date,
+            UNIX_TIMESTAMP(i.created_at) AS created_at_timestamp,
+            {_EXPIRY_SCHEDULE_CHANGED_TIMESTAMP_SQL}
+        FROM items AS i
+        WHERE i.id = %s
+        """,
+        (item_record_id,),
+    )
+    return cursor.fetchone()
 
 
 def _email_ineligibility_reason(item, email_template, app_email_enabled):
@@ -1135,6 +1196,7 @@ def _get_due_reminders(
             i.employee_id,
             i.expiry_date,
             UNIX_TIMESTAMP(i.created_at) AS created_at_timestamp,
+            {expiry_schedule_changed_select},
             e.name AS employee_name,
             r.id AS recipient_id,
             r.status AS recipient_status,
@@ -1175,7 +1237,12 @@ def _get_due_reminders(
         LEFT JOIN employees AS slack_employee ON slack_employee.id = sr.employee_id
         LEFT JOIN companies AS c ON c.id = i.company_id
         WHERE i.expiry_date <= %s
-    """.format(item_page_join=item_page_join)
+    """.format(
+        item_page_join=item_page_join,
+        expiry_schedule_changed_select=(
+            _EXPIRY_SCHEDULE_CHANGED_TIMESTAMP_SQL
+        ),
+    )
     item_query_values.append(expiry_horizon)
     if item_batch_size is not None:
         item_query += " AND i.expiry_date >= %s"
@@ -1294,7 +1361,7 @@ def _partition_automatic_due_reminders(
     current_due = []
     missed_due = []
     for item, rule in due:
-        if _is_scheduled_before_item_creation(
+        if _is_scheduled_before_item_schedule_established(
             item,
             _scheduled_datetime_for(item, rule),
             timezone_name,
@@ -1350,7 +1417,7 @@ def _partition_automatic_email_due_reminders(
     missed_due = []
 
     for item, rule in due:
-        if _is_scheduled_before_item_creation(
+        if _is_scheduled_before_item_schedule_established(
             item,
             _scheduled_datetime_for(item, rule),
             timezone_name,
@@ -1408,7 +1475,11 @@ def _record_slack_processing_status(
 ):
     if status not in {"scheduled", "skipped"}:
         raise ValueError("Only scheduled or skipped reminder records can be persisted.")
-    if _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
+    if _is_scheduled_before_item_schedule_established(
+        item,
+        scheduled_at,
+        timezone_name,
+    ):
         status = "skipped"
         reason = PRE_CREATION_REMINDER_SKIP_REASON
 
@@ -1541,7 +1612,11 @@ def _record_email_processing_status(
 ):
     if status not in {"scheduled", "skipped"}:
         raise ValueError("Only scheduled or skipped reminder records can be persisted.")
-    if _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
+    if _is_scheduled_before_item_schedule_established(
+        item,
+        scheduled_at,
+        timezone_name,
+    ):
         status = "skipped"
         reason = PRE_CREATION_REMINDER_SKIP_REASON
 
@@ -1699,7 +1774,7 @@ def run_safe_scheduler(admin_id, now=None):
         precreation_due = [
             (item, rule)
             for item, rule in due
-            if _is_scheduled_before_item_creation(
+            if _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
                 timezone_name,
@@ -2073,7 +2148,7 @@ def _get_slack_retry_candidates(
     timezone_name="America/New_York",
 ):
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id AS reminder_log_id,
             rl.item_record_id,
@@ -2095,6 +2170,7 @@ def _get_slack_retry_candidates(
             i.company_id,
             i.expiry_date,
             UNIX_TIMESTAMP(i.created_at) AS created_at_timestamp,
+            {_EXPIRY_SCHEDULE_CHANGED_TIMESTAMP_SQL},
             c.company_name,
             e.name AS employee_name,
             rr.name AS rule_name,
@@ -2196,7 +2272,11 @@ def _reserve_slack_reminder(
     message,
     reserved_at,
 ):
-    if _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
+    if _is_scheduled_before_item_schedule_established(
+        item,
+        scheduled_at,
+        timezone_name,
+    ):
         _record_slack_processing_status(
             cursor,
             run_id=run_id,
@@ -2361,7 +2441,7 @@ def _reserve_slack_retry(
     )
     if (
         candidate.get("created_at_timestamp") is not None
-        and _is_scheduled_before_item_creation(
+        and _is_scheduled_before_item_schedule_established(
             candidate,
             _retry_scheduled_datetime(candidate),
             candidate.get("timezone_snapshot", expiry_timezone),
@@ -2438,7 +2518,7 @@ def _reserve_slack_retry(
 
 def _recover_stale_pending_reminders(cursor, now_utc):
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id AS reminder_log_id,
             rl.scheduler_run_id,
@@ -2778,7 +2858,7 @@ def run_slack_scheduler(
         precreation_due = [
             (item, rule)
             for item, rule in due
-            if _is_scheduled_before_item_creation(
+            if _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
                 timezone_name,
@@ -2787,7 +2867,7 @@ def run_slack_scheduler(
         due = [
             (item, rule)
             for item, rule in due
-            if not _is_scheduled_before_item_creation(
+            if not _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
                 timezone_name,
@@ -3203,7 +3283,7 @@ def run_slack_scheduler(
                     "id": candidate["reminder_rule_id"],
                     "name": candidate["rule_name"],
                 }
-                if _is_scheduled_before_item_creation(
+                if _is_scheduled_before_item_schedule_established(
                     candidate,
                     _retry_scheduled_datetime(candidate),
                     candidate.get("timezone_snapshot", timezone_name),
@@ -3384,8 +3464,35 @@ def run_slack_scheduler(
             ).replace(tzinfo=None)
             delivery_started = monotonic()
             try:
-                if _is_scheduled_before_item_creation(
-                    reservation["item"],
+                latest_item_state = _get_latest_item_schedule_state(
+                    cursor,
+                    reservation["item"]["item_record_id"],
+                )
+                pre_delivery_item = (
+                    {
+                        **reservation["item"],
+                        **latest_item_state,
+                    }
+                    if latest_item_state is not None
+                    else None
+                )
+                if pre_delivery_item is None:
+                    delivery = {
+                        "success": False,
+                        "error": {
+                            "code": "item_unavailable",
+                            "detail": (
+                                "Notification cancelled because the item "
+                                "no longer exists before provider delivery."
+                            ),
+                        },
+                        "provider_message_id": None,
+                        "channel": reservation["recipient"].get(
+                            "slack_channel"
+                        ),
+                    }
+                elif _is_scheduled_before_item_schedule_established(
+                    pre_delivery_item,
                     reservation["scheduled_at"],
                     reservation["timezone_name"],
                 ):
@@ -3401,7 +3508,7 @@ def run_slack_scheduler(
                         ),
                     }
                 elif _is_item_expired(
-                    reservation["item"],
+                    pre_delivery_item,
                     _scheduler_now_utc(
                         now,
                         reservation.get(
@@ -3666,7 +3773,7 @@ def _filter_email_due_reminders(due, existing_reminders, timezone_name, now):
     for item, rule in due:
         if _is_item_expired(item, now, timezone_name):
             continue
-        if _is_scheduled_before_item_creation(
+        if _is_scheduled_before_item_schedule_established(
             item,
             _scheduled_datetime_for(item, rule),
             timezone_name,
@@ -3693,7 +3800,7 @@ def _get_email_retry_candidates(
     timezone_name="America/New_York",
 ):
     cursor.execute(
-        """
+        f"""
         SELECT
             rl.id AS reminder_log_id,
             rl.item_record_id,
@@ -3715,6 +3822,7 @@ def _get_email_retry_candidates(
             i.company_id,
             i.expiry_date,
             UNIX_TIMESTAMP(i.created_at) AS created_at_timestamp,
+            {_EXPIRY_SCHEDULE_CHANGED_TIMESTAMP_SQL},
             c.company_name,
             rr.name AS rule_name,
             rr.interval_unit,
@@ -3793,7 +3901,11 @@ def _reserve_email_reminder(
     message_snapshot,
     reserved_at,
 ):
-    if _is_scheduled_before_item_creation(item, scheduled_at, timezone_name):
+    if _is_scheduled_before_item_schedule_established(
+        item,
+        scheduled_at,
+        timezone_name,
+    ):
         _record_email_processing_status(
             cursor,
             run_id=run_id,
@@ -3962,7 +4074,7 @@ def _reserve_email_retry(
     )
     if (
         candidate.get("created_at_timestamp") is not None
-        and _is_scheduled_before_item_creation(
+        and _is_scheduled_before_item_schedule_established(
             candidate,
             _retry_scheduled_datetime(candidate),
             candidate.get("timezone_snapshot", expiry_timezone),
@@ -4617,7 +4729,7 @@ def run_email_scheduler(
         precreation_due = [
             (item, rule)
             for item, rule in due
-            if _is_scheduled_before_item_creation(
+            if _is_scheduled_before_item_schedule_established(
                 item,
                 _scheduled_datetime_for(item, rule),
                 timezone_name,
@@ -4993,7 +5105,7 @@ def run_email_scheduler(
                 "id": candidate["reminder_rule_id"],
                 "name": candidate["rule_name"],
             }
-            if _is_scheduled_before_item_creation(
+            if _is_scheduled_before_item_schedule_established(
                 candidate,
                 _retry_scheduled_datetime(candidate),
                 candidate.get("timezone_snapshot", timezone_name),
@@ -5126,8 +5238,36 @@ def run_email_scheduler(
             ).replace(tzinfo=None)
             delivery_started = monotonic()
             try:
-                if _is_scheduled_before_item_creation(
-                    reservation["item"],
+                latest_item_state = _get_latest_item_schedule_state(
+                    cursor,
+                    reservation["item"]["item_record_id"],
+                )
+                pre_delivery_item = (
+                    {
+                        **reservation["item"],
+                        **latest_item_state,
+                    }
+                    if latest_item_state is not None
+                    else None
+                )
+                if pre_delivery_item is None:
+                    delivery = {
+                        "success": False,
+                        "error": {
+                            "code": "item_unavailable",
+                            "detail": (
+                                "Notification cancelled because the item "
+                                "no longer exists before provider delivery."
+                            ),
+                        },
+                        "provider_message_id": None,
+                        "channel": "email",
+                        "delivered_addresses": [],
+                        "failed_addresses": reservation["email_addresses"],
+                        "retryable_failed_addresses": [],
+                    }
+                elif _is_scheduled_before_item_schedule_established(
+                    pre_delivery_item,
                     reservation["scheduled_at"],
                     reservation["timezone_name"],
                 ):
@@ -5144,7 +5284,7 @@ def run_email_scheduler(
                         "retryable_failed_addresses": [],
                     }
                 elif _is_item_expired(
-                    reservation["item"],
+                    pre_delivery_item,
                     _scheduler_now_utc(
                         now,
                         reservation.get(
