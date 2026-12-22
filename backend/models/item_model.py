@@ -308,6 +308,7 @@ def add_item(
                 else f"{generated_prefix}-{suffix}"
                 for suffix in range(10)
             ]
+        renewal_cycle_id = str(uuid.uuid4())
 
         for attempt, candidate_code in enumerate(item_codes):
             try:
@@ -320,9 +321,10 @@ def add_item(
                         company_id,
                         employee_id,
                         issue_date,
-                        expiry_date
+                        expiry_date,
+                        renewal_cycle_id
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         candidate_code,
@@ -332,6 +334,7 @@ def add_item(
                         employee_id,
                         issue_date,
                         expiry_date,
+                        renewal_cycle_id,
                     ),
                 )
                 created_id = cursor.lastrowid
@@ -429,11 +432,7 @@ def update_item(
         _require_company(cursor, company_id)
         _require_employee(cursor, employee_id)
         renewal_cycle_id = existing_item["renewal_cycle_id"]
-        if (
-            employee_id != existing_item["employee_id"]
-            or company_id != existing_item.get("company_id")
-            or expiry_schedule_changed
-        ):
+        if expiry_schedule_changed:
             renewal_cycle_id = str(uuid.uuid4())
 
         cursor.execute(

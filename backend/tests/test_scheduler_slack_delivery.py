@@ -868,6 +868,10 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                             item_batch_size=item_batch_size,
                         )
                         if due_query.called:
+                            self.assertEqual(
+                                due_query.call_args.kwargs["execution_time"],
+                                time(9, 0),
+                            )
                             self.assertFalse(
                                 due_query.call_args.kwargs.get(
                                     "include_email_recipients",
@@ -1417,6 +1421,55 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(existing["status"], "skipped")
         self.assertEqual(cursor.attempt_records, [])
 
+    def test_persisted_historical_skip_does_not_repeat_status_lookup(self):
+        created_at = datetime(
+            2026,
+            12,
+            1,
+            10,
+            0,
+            tzinfo=ZoneInfo("America/New_York"),
+        )
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "scheduled_date": date(2026, 12, 1),
+            "rule_code": "DAILY",
+            "channel": "slack",
+            "status": "skipped",
+            "error_message": (
+                "Skipped because the reminder was scheduled before the item "
+                "was created."
+            ),
+        }
+
+        result, cursor, send = self.run_scheduler(
+            existing=existing,
+            run_type="automatic",
+            now=datetime(
+                2026,
+                12,
+                1,
+                10,
+                0,
+                tzinfo=ZoneInfo("America/New_York"),
+            ),
+            expiry_date=datetime(2026, 12, 6, 15, 15),
+            created_at=created_at,
+            scheduled_at=datetime(2026, 12, 1, 9, 0),
+        )
+
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(len(result["skippedReminders"]), 1)
+        self.assertFalse(any(
+            "select rl.id, rl.status" in query
+            and "from reminder_log as rl" in query
+            for query in cursor.queries
+        ))
+        send.assert_not_called()
+
     def test_expired_slack_retry_is_terminal_without_delivery(self):
         existing = {
             "id": 42,
@@ -1844,18 +1897,18 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         before_due = QuerySequenceCursor([[rule], [item], templates])
         due_now = QuerySequenceCursor([[rule], [item], templates])
 
-        self.assertEqual(
-            scheduler_model._get_due_reminders(
-                before_due,
-                datetime(2026, 12, 3, 12, 59, 59),
-                "America/New_York",
-            )[3],
-            [],
+        due_before_expiry = scheduler_model._get_due_reminders(
+            before_due,
+            datetime(2026, 12, 3, 12, 59, 59),
+            "America/New_York",
+            execution_time=time(9, 0),
         )
+        self.assertEqual(len(due_before_expiry[3]), 1)
         due = scheduler_model._get_due_reminders(
             due_now,
             datetime(2026, 12, 3, 13, 0),
             "America/New_York",
+            execution_time=time(9, 0),
         )[3]
         self.assertEqual(due, [])
         self.assertEqual(
@@ -1865,6 +1918,116 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 rule["interval_value"],
             ),
             datetime(2026, 12, 3, 13, 0),
+        )
+
+    def test_daily_occurrence_uses_configured_time_for_due_selection(self):
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2026, 12, 26, 15, 15),
+            "created_at_timestamp": datetime(
+                2026,
+                12,
+                20,
+                tzinfo=ZoneInfo("America/New_York"),
+            ).timestamp(),
+        }
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        execution_time = time(9, 0)
+        before_due = scheduler_model._expand_due_reminders(
+            [item],
+            [rule],
+            datetime(2026, 12, 23, 8, 59),
+            "America/New_York",
+            execution_time,
+        )
+        due = scheduler_model._expand_due_reminders(
+            [item],
+            [rule],
+            datetime(2026, 12, 23, 9, 0),
+            "America/New_York",
+            execution_time,
+        )
+
+        self.assertNotIn(
+            date(2026, 12, 23),
+            {candidate["_scheduled_at"].date() for candidate, _ in before_due},
+        )
+        today_occurrence = next(
+            candidate
+            for candidate, _ in due
+            if candidate["_scheduled_at"].date() == date(2026, 12, 23)
+        )
+        configured_due = scheduler_model._apply_configured_execution_time(
+            [(today_occurrence, rule)],
+            "America/New_York",
+            execution_time,
+        )
+        self.assertEqual(
+            scheduler_model._scheduled_datetime_for(*configured_due[0]),
+            datetime(2026, 12, 23, 9, 0),
+        )
+
+    def test_daily_rule_expands_item_lookup_horizon_to_one_month(self):
+        now = datetime(2026, 12, 22, 12, 0)
+        daily_rule = {
+            "rule_code": "DAILY",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+
+        self.assertEqual(
+            scheduler_model._max_expiry_datetime(now, [daily_rule]),
+            datetime(2027, 1, 22, 12, 0),
+        )
+
+    def test_daily_due_check_respects_spring_forward_execution_time(self):
+        zone = ZoneInfo("America/New_York")
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2027, 3, 20, 15, 15),
+            "created_at_timestamp": datetime(
+                2027,
+                2,
+                1,
+                tzinfo=zone,
+            ).timestamp(),
+        }
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        execution_time = time(2, 30)
+        before_due = scheduler_model._expand_due_reminders(
+            [item],
+            [rule],
+            datetime(2027, 3, 14, 1, 59, tzinfo=zone),
+            "America/New_York",
+            execution_time,
+        )
+        due = scheduler_model._expand_due_reminders(
+            [item],
+            [rule],
+            datetime(2027, 3, 14, 3, 0, tzinfo=zone),
+            "America/New_York",
+            execution_time,
+        )
+
+        self.assertNotIn(
+            date(2027, 3, 14),
+            {candidate["_scheduled_at"].date() for candidate, _ in before_due},
+        )
+        self.assertIn(
+            date(2027, 3, 14),
+            {candidate["_scheduled_at"].date() for candidate, _ in due},
         )
 
     def test_due_lookup_skips_email_associations_for_slack(self):
@@ -1930,6 +2093,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             cursor,
             created_at.replace(tzinfo=None),
             "America/New_York",
+            execution_time=time(13, 0, 20),
         )[3]
 
         codes = [rule["rule_code"] for _, rule in due]
@@ -2959,6 +3123,28 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                         scheduler_model.run_slack_scheduler(7)
         connect.assert_not_called()
         send.assert_not_called()
+
+    def test_slack_configuration_error_is_handled_as_missing_destination(self):
+        item = {
+            "slack_recipient_id": 8,
+            "slack_recipient_status": "active",
+            "slack_recipient_enabled": 1,
+            "slack_channel": None,
+            "slack_user_id": None,
+        }
+        with patch.object(
+            scheduler_model,
+            "get_slack_configuration",
+            side_effect=scheduler_model.SlackConfigurationError(
+                "SLACK_BOT_TOKEN is not configured."
+            ),
+        ):
+            reason = scheduler_model._slack_ineligibility_reason(
+                item,
+                {"enabled": True},
+            )
+
+        self.assertIn("no configured Slack channel", reason)
 
     def test_safe_scheduled_record_without_attempt_is_delivered_once_in_place(self):
         existing = {

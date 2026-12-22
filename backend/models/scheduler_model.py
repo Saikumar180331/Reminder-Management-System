@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from decimal import Decimal
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from time import monotonic
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,7 @@ from models.email_service import (
     send_email_message,
 )
 from models.slack_service import (
+    SlackConfigurationError,
     format_slack_message_dates,
     get_slack_configuration,
     render_template,
@@ -320,6 +321,7 @@ def _expand_due_reminders(
     rules,
     now,
     timezone_name="America/New_York",
+    execution_time=None,
 ):
     now = as_local_datetime(now)
     zone = ZoneInfo(timezone_name)
@@ -332,7 +334,15 @@ def _expand_due_reminders(
             if rule.get("rule_code") not in SUPPORTED_REMINDER_RULE_CODES:
                 continue
             for scheduled_at in _daily_reminder_datetimes(item, rule):
-                if _datetime_utc(scheduled_at, timezone_name) <= now_utc:
+                effective_scheduled_at = _combine_scheduled_datetime(
+                    scheduled_at,
+                    timezone_name,
+                    execution_time,
+                )
+                if (
+                    _datetime_utc(effective_scheduled_at, timezone_name)
+                    <= now_utc
+                ):
                     if _is_daily_rule(rule):
                         synthetic_item = dict(item)
                         synthetic_item["_scheduled_at"] = (
@@ -652,7 +662,9 @@ def _max_expiry_datetime(now, rules):
     now = as_local_datetime(now)
     horizon = now
     for rule in rules:
-        if rule["interval_unit"] == "months":
+        if _is_daily_rule(rule):
+            horizon = max(horizon, _add_months(now, 1))
+        elif rule["interval_unit"] == "months":
             horizon = max(
                 horizon,
                 _add_months(now, int(rule["interval_value"])),
@@ -1150,6 +1162,7 @@ def _get_due_reminders(
     now,
     timezone_name,
     *,
+    execution_time=None,
     include_email_recipients=True,
     item_offset=None,
     item_batch_size=None,
@@ -1270,7 +1283,13 @@ def _get_due_reminders(
             "subject": row.get("subject"),
         }
 
-    due = _expand_due_reminders(items, rules, now, timezone_name)
+    due = _expand_due_reminders(
+        items,
+        rules,
+        now,
+        timezone_name,
+        execution_time,
+    )
     return items, rules, templates, due
 
 
@@ -1801,6 +1820,7 @@ def run_safe_scheduler(admin_id, now=None):
             cursor,
             local_now_naive,
             timezone_name,
+            execution_time=settings.get("execution_time"),
         )
         due = _apply_configured_execution_time(
             due,
@@ -2875,6 +2895,7 @@ def run_slack_scheduler(
             cursor,
             local_now_naive,
             timezone_name,
+            execution_time=settings.get("execution_time"),
             include_email_recipients=False,
             item_offset=item_offset,
             item_batch_size=item_batch_size,
@@ -3036,23 +3057,11 @@ def run_slack_scheduler(
                 for item, rule, _ in skip_candidates
             )
             if not needs_skip_records:
-                skipped_reminders = []
-                for item, rule, reason in skip_candidates:
-                    _record_slack_processing_status(
-                        cursor,
-                        run_id=None,
-                        item=item,
-                        rule=rule,
-                        scheduled_at=_scheduled_datetime_for(item, rule),
-                        timezone_name=timezone_name,
-                        cycle_id=item.get("renewal_cycle_id"),
-                        status="skipped",
-                        reason=reason,
-                    )
-                    skipped_reminders.append(
-                        _skipped_slack_reminder(item, rule, reason)
-                    )
-                connection.commit()
+                skipped_reminders = [
+                    _skipped_slack_reminder(item, rule, reason)
+                    for item, rule, reason in skip_candidates
+                ]
+                connection.rollback()
                 return {
                     "id": None,
                     "executionType": "Automatic Slack Delivery",
@@ -4753,6 +4762,7 @@ def run_email_scheduler(
             cursor,
             local_now_naive,
             timezone_name,
+            execution_time=settings.get("execution_time"),
             item_offset=item_offset,
             item_batch_size=item_batch_size,
         )

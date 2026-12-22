@@ -87,7 +87,14 @@ class ItemReminderCycleTests(unittest.TestCase):
                 "expiry_date": "2026-12-01",
             })
 
-    def update_item(self, existing, updated, employee_id=2, expiry_date=None):
+    def update_item(
+        self,
+        existing,
+        updated,
+        employee_id=2,
+        company_id=None,
+        expiry_date=None,
+    ):
         cursor = Mock()
         connection = Mock()
         connection.cursor.return_value = cursor
@@ -106,7 +113,11 @@ class ItemReminderCycleTests(unittest.TestCase):
                             11,
                             "Certificate",
                             "Certificate",
-                            existing.get("company_id", 3),
+                            (
+                                existing.get("company_id", 3)
+                                if company_id is None
+                                else company_id
+                            ),
                             employee_id,
                             date(2025, 1, 1),
                             expiry_date or existing["expiry_date"],
@@ -114,6 +125,47 @@ class ItemReminderCycleTests(unittest.TestCase):
                         )
         self.record_activity = record_activity
         return cursor, connection
+
+    def test_new_item_starts_with_a_renewal_cycle_id(self):
+        cursor = Mock()
+        cursor.lastrowid = 11
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        cycle_id = uuid.UUID("11111111-2222-3333-4444-555555555555")
+        created_item = item_record(
+            date(2026, 12, 1),
+            cycle_id=str(cycle_id),
+        )
+
+        with patch.object(item_model, "_get_connection", return_value=connection):
+            with patch.object(item_model, "_require_company"):
+                with patch.object(item_model, "_require_employee"):
+                    with patch.object(
+                        item_model,
+                        "_fetch_item",
+                        return_value=created_item,
+                    ):
+                        with patch.object(item_model, "record_activity"):
+                            with patch.object(
+                                item_model.uuid,
+                                "uuid4",
+                                return_value=cycle_id,
+                            ):
+                                result = item_model.add_item(
+                                    "Certificate",
+                                    "Certificate",
+                                    3,
+                                    2,
+                                    date(2025, 1, 1),
+                                    date(2026, 12, 1),
+                                    item_code="CERT-11",
+                                    admin_id=7,
+                                )
+
+        self.assertIn("renewal_cycle_id", cursor.execute.call_args.args[0])
+        self.assertEqual(cursor.execute.call_args.args[1][7], str(cycle_id))
+        self.assertEqual(result["renewal_cycle_id"], str(cycle_id))
+        connection.commit.assert_called_once_with()
 
     def test_expiry_date_change_creates_a_new_cycle_id(self):
         existing = item_record(date(2026, 12, 1))
@@ -132,19 +184,93 @@ class ItemReminderCycleTests(unittest.TestCase):
         self.assertEqual(update_call.args[1][6], str(new_cycle_id))
         connection.commit.assert_called_once_with()
 
-    def test_employee_change_creates_a_new_cycle_id(self):
+    def test_employee_change_preserves_the_expiry_schedule_cycle(self):
         existing = item_record(date(2026, 12, 1), employee_id=2)
         updated = item_record(date(2026, 12, 1), employee_id=3)
-        new_cycle_id = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
 
-        with patch.object(item_model.uuid, "uuid4", return_value=new_cycle_id):
+        with patch.object(item_model.uuid, "uuid4") as generate_cycle:
             cursor, _connection = self.update_item(
                 existing,
                 updated,
                 employee_id=3,
             )
 
-        self.assertEqual(cursor.execute.call_args.args[1][6], str(new_cycle_id))
+        self.assertEqual(cursor.execute.call_args.args[1][6], "cycle-current")
+        generate_cycle.assert_not_called()
+
+    def test_company_change_preserves_the_expiry_schedule_cycle(self):
+        existing = item_record(date(2026, 12, 1), company_id=3)
+        updated = item_record(date(2026, 12, 1), company_id=4)
+
+        with patch.object(item_model.uuid, "uuid4") as generate_cycle:
+            cursor, _connection = self.update_item(
+                existing,
+                updated,
+                company_id=4,
+            )
+
+        self.assertEqual(cursor.execute.call_args.args[1][6], "cycle-current")
+        generate_cycle.assert_not_called()
+
+    def test_multiple_expiry_edits_create_distinct_schedule_cycles(self):
+        first_cycle = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        second_cycle = uuid.UUID("11111111-2222-3333-4444-555555555555")
+        first_cursor = Mock()
+        second_cursor = Mock()
+
+        with patch.object(
+            item_model,
+            "_get_connection",
+            side_effect=[
+                Mock(cursor=Mock(return_value=first_cursor)),
+                Mock(cursor=Mock(return_value=second_cursor)),
+            ],
+        ):
+            with patch.object(
+                item_model,
+                "_fetch_item",
+                side_effect=[
+                    item_record(date(2026, 12, 1)),
+                    item_record(date(2027, 1, 1), cycle_id=str(first_cycle)),
+                    item_record(date(2027, 1, 1), cycle_id=str(first_cycle)),
+                    item_record(date(2027, 2, 1), cycle_id=str(second_cycle)),
+                ],
+            ):
+                with patch.object(item_model, "_require_company"):
+                    with patch.object(item_model, "_require_employee"):
+                        with patch.object(item_model, "record_activity"):
+                            with patch.object(
+                                item_model.uuid,
+                                "uuid4",
+                                side_effect=[first_cycle, second_cycle],
+                            ):
+                                item_model.update_item(
+                                    11,
+                                    "Certificate",
+                                    "Certificate",
+                                    3,
+                                    2,
+                                    date(2025, 1, 1),
+                                    date(2027, 1, 1),
+                                )
+                                item_model.update_item(
+                                    11,
+                                    "Certificate",
+                                    "Certificate",
+                                    3,
+                                    2,
+                                    date(2025, 1, 1),
+                                    date(2027, 2, 1),
+                                )
+
+        self.assertEqual(
+            first_cursor.execute.call_args.args[1][6],
+            str(first_cycle),
+        )
+        self.assertEqual(
+            second_cursor.execute.call_args.args[1][6],
+            str(second_cycle),
+        )
 
     def test_update_preserves_company_and_allows_no_employee(self):
         existing = item_record(date(2026, 12, 1), employee_id=None)

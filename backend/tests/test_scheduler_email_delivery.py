@@ -590,7 +590,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                     self.templates,
                     selected_due,
                 ),
-            ),
+            ) as due_query,
             patch.object(
                 scheduler_model,
                 "send_email_message",
@@ -613,6 +613,10 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 item_offset=item_offset,
                 item_batch_size=item_batch_size,
             )
+        self.assertEqual(
+            due_query.call_args.kwargs["execution_time"],
+            time(9, 0),
+        )
         return result, cursor, connection, send
 
     def test_empty_automatic_batch_returns_complete_worker_result(self):
