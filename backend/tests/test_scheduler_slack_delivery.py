@@ -1837,7 +1837,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             os.environ.pop("SLACK_CATCH_UP_WINDOW_MINUTES", None)
             self.assertEqual(
                 scheduler_model._slack_catch_up_window_minutes(),
-                1440,
+                32 * 24 * 60,
             )
         with patch.dict(
             os.environ,
@@ -1856,6 +1856,52 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 "SLACK_CATCH_UP_WINDOW_MINUTES",
             ):
                 scheduler_model._slack_catch_up_window_minutes()
+
+    def test_long_backlogs_are_eligible_on_every_resume_weekday(self):
+        rule = {
+            "id": 4,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        monday = date(2026, 3, 2)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SLACK_CATCH_UP_WINDOW_MINUTES", None)
+            window = timedelta(
+                minutes=scheduler_model._slack_catch_up_window_minutes()
+            )
+            for resume_weekday in range(7):
+                resume_date = monday + timedelta(days=resume_weekday)
+                for downtime_days in (2, 5, 7, 10, 30):
+                    with self.subTest(
+                        resume_weekday=resume_weekday,
+                        downtime_days=downtime_days,
+                    ):
+                        item = {
+                            "item_record_id": 11,
+                            "renewal_cycle_id": "cycle-1",
+                            "_scheduled_at": datetime.combine(
+                                resume_date - timedelta(days=downtime_days),
+                                time(9, 0),
+                            ),
+                        }
+                        current, missed = (
+                            scheduler_model._partition_automatic_due_reminders(
+                                [(item, rule)],
+                                datetime.combine(
+                                    resume_date,
+                                    time(9, 31),
+                                ),
+                                {},
+                                "America/New_York",
+                                window,
+                            )
+                        )
+
+                        self.assertEqual(current, [(item, rule)])
+                        self.assertEqual(missed, [])
 
     def test_slack_catch_up_processes_09_at_1512(self):
         item = {

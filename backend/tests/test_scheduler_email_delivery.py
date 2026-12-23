@@ -2058,13 +2058,11 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "interval_value": 1,
         }
         due_at = datetime(
-            2026, 12, 4, 9, 1, tzinfo=ZoneInfo("America/New_York")
+            2026, 12, 31, 9, 1, tzinfo=ZoneInfo("America/New_York")
         )
 
-        with patch.dict(
-            os.environ,
-            {"EMAIL_CATCH_UP_WINDOW_MINUTES": str(30 * 24 * 60)},
-        ):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EMAIL_CATCH_UP_WINDOW_MINUTES", None)
             result, cursor, _connection, send = self.run_email_scheduler(
                 items=[item],
                 due=[(item, rule)],
@@ -2252,7 +2250,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             os.environ.pop("EMAIL_CATCH_UP_WINDOW_MINUTES", None)
             self.assertEqual(
                 scheduler_model._email_catch_up_window_minutes(),
-                1440,
+                32 * 24 * 60,
             )
 
             with patch.dict(

@@ -51,8 +51,9 @@ def _record_activity_with_duration(*args, **kwargs):
 
 
 AUTOMATIC_DUE_GRACE_SECONDS = SCHEDULER_POLL_INTERVAL_SECONDS + 5
-DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES = 24 * 60
-DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES = 24 * 60
+DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES = 32 * 24 * 60
+DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES = 32 * 24 * 60
+RECOVERY_NOTIFICATION_THRESHOLD_MINUTES = 24 * 60
 MAX_AUTOMATIC_REMINDER_BATCH_SIZE = 100
 AUTOMATIC_ITEM_BATCH_SIZE = 100
 MISSED_AUTOMATIC_REMINDER_REASON = (
@@ -3148,7 +3149,7 @@ def run_slack_scheduler(
                 due,
                 local_now,
                 timezone_name,
-                timedelta(minutes=DEFAULT_SLACK_CATCH_UP_WINDOW_MINUTES),
+                timedelta(minutes=RECOVERY_NOTIFICATION_THRESHOLD_MINUTES),
             )
             if not include_new_due:
                 due = []
@@ -5245,7 +5246,7 @@ def run_email_scheduler(
                 due,
                 local_now,
                 timezone_name,
-                timedelta(minutes=DEFAULT_EMAIL_CATCH_UP_WINDOW_MINUTES),
+                timedelta(minutes=RECOVERY_NOTIFICATION_THRESHOLD_MINUTES),
             )
             if not include_new_due:
                 due = []

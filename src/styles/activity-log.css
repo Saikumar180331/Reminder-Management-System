@@ -425,6 +425,33 @@
   font-size: 10px;
 }
 
+.activity-log-notification-status {
+  border-radius: 999px;
+  display: inline-flex;
+  font-size: 10px;
+  font-weight: 700;
+  justify-self: start;
+  padding: 2px 7px;
+}
+
+.activity-log-notification-status-sent,
+.activity-log-notification-status-delivered {
+  background: #e7f7ee;
+  color: #16834b;
+}
+
+.activity-log-notification-status-failed,
+.activity-log-notification-status-skipped {
+  background: #fff0ef;
+  color: #c2413b;
+}
+
+.activity-log-notification-status-pending,
+.activity-log-notification-status-scheduled {
+  background: #fff7e6;
+  color: #a16207;
+}
+
 .activity-log-category-employees {
   background: #eaf1ff;
   color: #2563eb;

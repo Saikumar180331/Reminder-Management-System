@@ -184,9 +184,10 @@ class SchedulerWorkerTests(unittest.TestCase):
         start_scheduler.assert_not_called()
         self.assertTrue(connection.closed)
 
-    def test_worker_keeps_application_startup_boundary_across_polls(self):
-        startup_at = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
-        self.app.config["SCHEDULER_STARTUP_AT_UTC"] = startup_at
+    def test_worker_does_not_pass_startup_time_as_a_recovery_boundary(self):
+        self.app.config["SCHEDULER_STARTUP_AT_UTC"] = datetime(
+            2026, 12, 22, 12, 0, tzinfo=timezone.utc
+        )
         worker = scheduler_worker.SchedulerWorker(self.app)
         responses = [
             scheduler_result(batchHasMoreItems=True, batchNextOffset=100),
@@ -200,13 +201,12 @@ class SchedulerWorkerTests(unittest.TestCase):
         ) as run_email:
             worker._run_scheduler_batches(run_email, "email")
 
-        self.assertIs(worker.startup_at, startup_at)
-        self.assertEqual(
-            [
-                call.kwargs["startup_at"]
+        self.assertFalse(hasattr(worker, "startup_at"))
+        self.assertTrue(
+            all(
+                "startup_at" not in call.kwargs
                 for call in run_email.call_args_list
-            ],
-            [startup_at, startup_at],
+            )
         )
 
     def test_apscheduler_uses_a_single_coalesced_interval_job(self):
@@ -258,7 +258,6 @@ class SchedulerWorkerTests(unittest.TestCase):
             include_retries=True,
             item_offset=0,
             item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
-            startup_at=worker.startup_at,
         )
         run_email.assert_called_once_with(
             None,
@@ -267,7 +266,6 @@ class SchedulerWorkerTests(unittest.TestCase):
             include_retries=True,
             item_offset=0,
             item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
-            startup_at=worker.startup_at,
         )
 
     def test_enabled_worker_runs_without_admin_or_frontend_request(self):
@@ -304,7 +302,6 @@ class SchedulerWorkerTests(unittest.TestCase):
             "include_retries": True,
             "item_offset": 0,
             "item_batch_size": scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
-            "startup_at": worker.startup_at,
         }
         run_slack.assert_called_once_with(*expected_args, **expected_kwargs)
         run_email.assert_called_once_with(*expected_args, **expected_kwargs)
@@ -333,7 +330,6 @@ class SchedulerWorkerTests(unittest.TestCase):
             include_retries=True,
             item_offset=0,
             item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
-            startup_at=worker.startup_at,
         )
 
     def test_email_failure_does_not_prevent_slack_scheduler(self):
@@ -360,7 +356,6 @@ class SchedulerWorkerTests(unittest.TestCase):
             include_retries=True,
             item_offset=0,
             item_batch_size=scheduler_worker.AUTOMATIC_ITEM_BATCH_SIZE,
-            startup_at=worker.startup_at,
         )
 
     def test_worker_repeats_full_batches_and_advances_item_pages(self):

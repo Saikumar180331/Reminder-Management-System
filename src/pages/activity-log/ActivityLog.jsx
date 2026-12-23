@@ -84,11 +84,18 @@ function getCategoryClass(category) {
   return String(category || "other").toLowerCase().replace(/\s+/g, "-");
 }
 
+function formatNotificationStatus(status) {
+  return String(status || "")
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, letter => letter.toUpperCase());
+}
+
 function formatActivityDetails(details, sourceTimeZone) {
+  const timeZone = details.timezone_snapshot || sourceTimeZone;
   const formatted = Object.fromEntries(
     Object.entries(details).map(([key, value]) => [
       key,
-      typeof value === "string" ? formatDatesInText(value, sourceTimeZone) : value
+      typeof value === "string" ? formatDatesInText(value, timeZone) : value
     ])
   );
   if (
@@ -98,7 +105,7 @@ function formatActivityDetails(details, sourceTimeZone) {
     formatted.scheduled_date = formatDisplayDateTime(
       `${details.scheduled_date}T${details.scheduled_time}`,
       "Not available",
-      sourceTimeZone
+      timeZone
     );
   }
   return formatted;
@@ -484,7 +491,10 @@ function ActivityLog() {
               ) : activities.length > 0 ? activities.map((activity, index) => {
                 const Icon = CATEGORY_ICONS[activity.category] || Bell;
                 const categoryClass = getCategoryClass(activity.category);
-                const failed = activity.notificationStatus === "Failed";
+                const notificationStatus = String(
+                  activity.notificationStatus || ""
+                ).toLowerCase();
+                const failed = notificationStatus === "failed";
 
                 return (
                   <tr key={activity.id}>
@@ -508,6 +518,13 @@ function ActivityLog() {
                             {activity.activity}
                           </span>
                           <span className="activity-log-category-label">{activity.category}</span>
+                          {notificationStatus && (
+                            <span
+                              className={`activity-log-notification-status activity-log-notification-status-${notificationStatus}`}
+                            >
+                              {formatNotificationStatus(activity.notificationStatus)}
+                            </span>
+                          )}
                         </span>
                       </div>
                     </td>
@@ -625,7 +642,10 @@ function ActivityDetailsModal({
     { label: "Recipient name", value: activity.recipientName },
     { label: "Recipient email", value: activity.recipientEmail },
     { label: "Notification channel", value: activity.channel },
-    { label: "Notification status", value: activity.notificationStatus },
+    {
+      label: "Notification status",
+      value: formatNotificationStatus(activity.notificationStatus)
+    },
     { label: "Failure reason", value: activity.failureReason, wide: true }
   ].filter(field => field.value !== null && field.value !== undefined && field.value !== "");
 

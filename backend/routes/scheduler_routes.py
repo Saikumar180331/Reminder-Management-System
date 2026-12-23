@@ -242,7 +242,6 @@ def run_scheduler():
     try:
         execution = run_safe_scheduler(
             session["admin_id"],
-            startup_at=current_app.config.get("SCHEDULER_STARTUP_AT_UTC"),
         )
         return jsonify({
             "success": True,
@@ -274,7 +273,6 @@ def run_slack_reminders():
     try:
         execution = run_slack_scheduler(
             session["admin_id"],
-            startup_at=current_app.config.get("SCHEDULER_STARTUP_AT_UTC"),
         )
         return jsonify({
             "success": True,

@@ -86,10 +86,6 @@ def _validate_scheduler_result(result, channel):
 class SchedulerWorker:
     def __init__(self, app):
         self.app = app
-        self.startup_at = app.config.get(
-            "SCHEDULER_STARTUP_AT_UTC",
-            datetime.now(timezone.utc),
-        )
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._run,
@@ -227,7 +223,6 @@ class SchedulerWorker:
                 include_retries=True,
                 item_offset=item_offset,
                 item_batch_size=AUTOMATIC_ITEM_BATCH_SIZE,
-                startup_at=self.startup_at,
             )
             if result is None:
                 return

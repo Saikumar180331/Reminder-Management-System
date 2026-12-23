@@ -49,6 +49,63 @@ _ACTIVITY_EVENTS_SQL = """
     LEFT JOIN items AS i ON i.id = al.item_record_id
     LEFT JOIN employees AS e
         ON e.id = COALESCE(al.employee_id, i.employee_id)
+    WHERE NOT (
+        al.category = 'Notifications'
+        AND al.action IN (
+            'Email Reminder Attempt',
+            'Slack Reminder Attempt'
+        )
+    )
+    UNION ALL
+    SELECT
+        CONCAT('R-', rl.id) AS id,
+        'reminder' AS record_kind,
+        'Notifications' AS category,
+        CONCAT(UPPER(rl.channel), ' Reminder') AS action,
+        CONCAT(
+            UPPER(LEFT(rl.status, 1)),
+            SUBSTRING(rl.status, 2),
+            ' ',
+            UPPER(rl.channel),
+            ' reminder for ',
+            rr.name,
+            '.',
+            CASE
+                WHEN NULLIF(rl.error_message, '') IS NULL THEN ''
+                ELSE CONCAT(' ', rl.error_message)
+            END
+        ) AS description,
+        'System' AS performed_by,
+        rl.employee_id,
+        e.name AS employee_name,
+        e.email AS employee_email,
+        rl.item_record_id,
+        i.item_id,
+        i.item_name,
+        e.name AS recipient_name,
+        NULL AS recipient_email,
+        rl.channel,
+        rl.status AS notification_status,
+        rl.error_message AS failure_reason,
+        'reminder' AS entity_type,
+        CAST(rl.id AS CHAR) AS entity_id,
+        rl.scheduler_run_id,
+        CAST(ROUND(UNIX_TIMESTAMP(rl.updated_at) * 1000) AS UNSIGNED)
+            AS created_at_ms,
+        JSON_OBJECT(
+            'channel', rl.channel,
+            'delivery_result', rl.status,
+            'failure_reason', rl.error_message,
+            'reminder_rule', rr.name,
+            'scheduled_date', DATE_FORMAT(rl.scheduled_date, '%Y-%m-%d'),
+            'scheduled_time', TIME_FORMAT(rl.scheduled_time, '%H:%i:%s'),
+            'timezone_snapshot', rl.timezone_snapshot,
+            'retry_count', rl.retry_count
+        ) AS details
+    FROM reminder_log AS rl
+    JOIN reminder_rules AS rr ON rr.id = rl.reminder_rule_id
+    LEFT JOIN items AS i ON i.id = rl.item_record_id
+    LEFT JOIN employees AS e ON e.id = rl.employee_id
 """
 
 _SAFE_DETAIL_KEYS = {

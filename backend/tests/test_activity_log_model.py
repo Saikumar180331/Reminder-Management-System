@@ -80,14 +80,19 @@ class ActivityLogModelTests(unittest.TestCase):
             "message_snapshot",
             "recipient_snapshot",
             "password_hash",
-            "error_message",
             "provider_message_id",
         ):
             self.assertNotIn(field, _ACTIVITY_EVENTS_SQL)
 
-    def test_activity_log_query_excludes_reminder_log_events(self):
+    def test_activity_log_query_includes_reminder_delivery_records(self):
         self.assertIn("FROM activity_logs AS al", _ACTIVITY_EVENTS_SQL)
-        self.assertNotIn("reminder_log", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("Email Reminder Attempt", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("Slack Reminder Attempt", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("UNION ALL", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("FROM reminder_log AS rl", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("CONCAT('R-', rl.id) AS id", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("rl.status AS notification_status", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("rl.error_message AS failure_reason", _ACTIVITY_EVENTS_SQL)
 
     def test_record_activity_uses_parameterized_insert(self):
         class Cursor:
