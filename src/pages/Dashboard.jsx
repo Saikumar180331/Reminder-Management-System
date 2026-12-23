@@ -70,7 +70,7 @@ function Dashboard() {
     <main className="dashboard-page">
       <header className="dashboard-heading">
         <div>
-          <p>All displayed times use America/New_York.</p>
+          <p>{`All displayed times use ${data.timezone}.`}</p>
         </div>
       </header>
 

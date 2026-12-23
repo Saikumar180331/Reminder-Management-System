@@ -171,19 +171,18 @@ def _combine_scheduled_datetime(date_value, timezone_name, execution_time):
     if isinstance(date_value, datetime):
         if date_value.tzinfo is not None:
             local_date = date_value.astimezone(zone).date()
+            local_time = date_value.astimezone(zone).timetz().replace(tzinfo=None)
         else:
             local_date = date_value.date()
+            local_time = date_value.time()
     elif isinstance(date_value, date):
         local_date = date_value
+        local_time = time.min
     else:
         local_date = as_local_datetime(date_value).date()
+        local_time = time.min
 
-    configured_time = (
-        _as_time(execution_time)
-        if execution_time is not None
-        else time(9, 0)
-    )
-    candidate = datetime.combine(local_date, configured_time)
+    candidate = datetime.combine(local_date, local_time)
 
     for minute_offset in range(24 * 60 + 1):
         resolved = candidate + timedelta(minutes=minute_offset)
@@ -339,8 +338,6 @@ def _expand_due_reminders(
     now_utc = _datetime_utc(now, timezone_name)
     due = []
     for item in items:
-        if _is_item_expired(item, now, timezone_name):
-            continue
         for rule in rules:
             if rule.get("rule_code") not in SUPPORTED_REMINDER_RULE_CODES:
                 continue
@@ -354,6 +351,9 @@ def _expand_due_reminders(
                     _datetime_utc(effective_scheduled_at, timezone_name)
                     <= now_utc
                 ):
+                    if _is_item_expired(item, now, timezone_name):
+                        if not _is_expiry_day_rule(rule):
+                            continue
                     if _is_daily_rule(rule):
                         synthetic_item = dict(item)
                         synthetic_item["_scheduled_at"] = (
@@ -394,6 +394,25 @@ def _is_item_expired(item, now, timezone_name):
         timezone_name,
     )
 
+
+def _is_expiry_occurrence_within_delivery_grace(
+    item,
+    rule,
+    scheduled_at,
+    delivered_at,
+    timezone_name,
+):
+    if not _is_expiry_day_rule(rule):
+        return False
+    expiry_utc = _datetime_utc(item["expiry_date"], timezone_name)
+    scheduled_utc = _datetime_utc(scheduled_at, timezone_name)
+    delivered_utc = _datetime_utc(delivered_at, timezone_name)
+    return (
+        scheduled_utc == expiry_utc
+        and delivered_utc >= scheduled_utc
+        and delivered_utc - expiry_utc
+        <= timedelta(seconds=AUTOMATIC_DUE_GRACE_SECONDS)
+    )
 
 def _is_terminal_skipped_reminder(existing):
     if not isinstance(existing, dict) or existing.get("status") != "skipped":
@@ -1455,17 +1474,24 @@ def _partition_automatic_due_reminders(
             ):
                 continue
 
-        if (
-            item.get("expiry_date") is not None
-            and _is_item_expired(item, now, timezone_name)
-        ):
-            continue
         scheduled_at = _scheduled_datetime_for(item, rule)
         if scheduled_at.tzinfo is None:
             scheduled_at = scheduled_at.replace(tzinfo=zone)
         else:
             scheduled_at = scheduled_at.astimezone(zone)
         scheduled_utc = scheduled_at.astimezone(timezone.utc)
+        if (
+            item.get("expiry_date") is not None
+            and _is_item_expired(item, now, timezone_name)
+            and not _is_expiry_occurrence_within_delivery_grace(
+                item,
+                rule,
+                scheduled_at,
+                now,
+                timezone_name,
+            )
+        ):
+            continue
         if scheduled_utc > now_utc:
             continue
         if scheduled_utc < cutoff_utc:
@@ -1515,18 +1541,24 @@ def _partition_automatic_email_due_reminders(
             ):
                 continue
 
-        if (
-            item.get("expiry_date") is not None
-            and _is_item_expired(item, now, timezone_name)
-        ):
-            continue
         scheduled_at = _scheduled_datetime_for(item, rule)
         if scheduled_at.tzinfo is None:
             scheduled_at = scheduled_at.replace(tzinfo=zone)
         else:
             scheduled_at = scheduled_at.astimezone(zone)
         scheduled_utc = scheduled_at.astimezone(timezone.utc)
-
+        if (
+            item.get("expiry_date") is not None
+            and _is_item_expired(item, now, timezone_name)
+            and not _is_expiry_occurrence_within_delivery_grace(
+                item,
+                rule,
+                scheduled_at,
+                now,
+                timezone_name,
+            )
+        ):
+            continue
         if scheduled_utc > now_utc:
             continue
         if scheduled_utc < cutoff_utc:
@@ -2437,7 +2469,16 @@ def _reserve_slack_reminder(
             reason=PRE_CREATION_REMINDER_SKIP_REASON,
         )
         return None, PRE_CREATION_REMINDER_SKIP_REASON
-    if _is_item_expired(item, reserved_at, timezone_name):
+    if (
+        _is_item_expired(item, reserved_at, timezone_name)
+        and not _is_expiry_occurrence_within_delivery_grace(
+            item,
+            rule,
+            scheduled_at,
+            reserved_at,
+            timezone_name,
+        )
+    ):
         return None, "Reminder cancelled because the item expired before reservation."
     scheduled_condition = ""
     params = [item["item_record_id"], rule["id"], cycle_id]
@@ -3077,11 +3118,6 @@ def run_slack_scheduler(
             timezone_name,
             settings.get("execution_time"),
         )
-        due = [
-            (item, rule)
-            for item, rule in due
-            if not _is_item_expired(item, local_now, timezone_name)
-        ]
         prestartup_due = [
             (item, rule)
             for item, rule in due
@@ -3536,6 +3572,12 @@ def run_slack_scheduler(
                     slack_item,
                     _scheduler_now_utc(now, timezone_name),
                     timezone_name,
+                ) and not _is_expiry_occurrence_within_delivery_grace(
+                    slack_item,
+                    rule,
+                    scheduled_at,
+                    _scheduler_now_utc(now, timezone_name),
+                    timezone_name,
                 ):
                     skipped_reminders.append(
                         _skipped_slack_reminder(
@@ -3860,6 +3902,21 @@ def run_slack_scheduler(
                         "expiry_timezone_name",
                         reservation["timezone_name"],
                     ),
+                ) and not _is_expiry_occurrence_within_delivery_grace(
+                    pre_delivery_item,
+                    reservation["rule"],
+                    reservation["scheduled_at"],
+                    _scheduler_now_utc(
+                        now,
+                        reservation.get(
+                            "expiry_timezone_name",
+                            reservation["timezone_name"],
+                        ),
+                    ),
+                    reservation.get(
+                        "expiry_timezone_name",
+                        reservation["timezone_name"],
+                    ),
                 ):
                     delivery = {
                         "success": False,
@@ -4114,8 +4171,6 @@ def _get_existing_email_reminder_statuses(cursor, due):
 def _filter_email_due_reminders(due, existing_reminders, timezone_name, now):
     filtered_due = []
     for item, rule in due:
-        if _is_item_expired(item, now, timezone_name):
-            continue
         if _is_scheduled_before_item_schedule_established(
             item,
             _scheduled_datetime_for(item, rule),
@@ -4282,7 +4337,16 @@ def _reserve_email_reminder(
             reason=PRE_CREATION_REMINDER_SKIP_REASON,
         )
         return None, PRE_CREATION_REMINDER_SKIP_REASON
-    if _is_item_expired(item, reserved_at, timezone_name):
+    if (
+        _is_item_expired(item, reserved_at, timezone_name)
+        and not _is_expiry_occurrence_within_delivery_grace(
+            item,
+            rule,
+            scheduled_at,
+            reserved_at,
+            timezone_name,
+        )
+    ):
         return None, "Reminder cancelled because the item expired before reservation."
     scheduled_condition = ""
     params = [item["item_record_id"], rule["id"], cycle_id]
@@ -5507,6 +5571,12 @@ def run_email_scheduler(
                 item,
                 _scheduler_now_utc(now, timezone_name),
                 timezone_name,
+            ) and not _is_expiry_occurrence_within_delivery_grace(
+                item,
+                rule,
+                scheduled_at,
+                _scheduler_now_utc(now, timezone_name),
+                timezone_name,
             ):
                 skipped_reminders.append({
                     "itemId": item["item_record_id"],
@@ -5859,6 +5929,21 @@ def run_email_scheduler(
                     }
                 elif _is_item_expired(
                     pre_delivery_item,
+                    _scheduler_now_utc(
+                        now,
+                        reservation.get(
+                            "expiry_timezone_name",
+                            reservation["timezone_name"],
+                        ),
+                    ),
+                    reservation.get(
+                        "expiry_timezone_name",
+                        reservation["timezone_name"],
+                    ),
+                ) and not _is_expiry_occurrence_within_delivery_grace(
+                    pre_delivery_item,
+                    reservation["rule"],
+                    reservation["scheduled_at"],
                     _scheduler_now_utc(
                         now,
                         reservation.get(

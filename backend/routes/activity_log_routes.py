@@ -1,3 +1,4 @@
+import re
 from datetime import date
 
 from flask import Blueprint, current_app, jsonify, request
@@ -6,6 +7,7 @@ from models.activity_log_model import (
     ActivityLogConfigurationError,
     ActivityLogDatabaseUnavailableError,
     ActivityLogExportTooLargeError,
+    ActivityLogQueryError,
     export_activity_logs,
     get_activity_log_by_id,
     get_activity_log_filter_options,
@@ -62,11 +64,34 @@ def _parse_positive_integer(value, field, default, maximum=None):
 
 
 def _database_error(operation, error):
+    database_error = (
+        error.database_error
+        if isinstance(error, ActivityLogQueryError)
+        else error
+    )
+    message = getattr(database_error, "msg", None)
+    if isinstance(message, str):
+        message = re.sub(r"'[^']*'|\"[^\"]*\"", "[redacted]", message)
+        message = re.sub(
+            r"(?i)\b(password|passphrase|secret|token|api[_-]?key)\b\s*[:=]\s*\S+",
+            r"\1=[redacted]",
+            message,
+        )[:300]
+    else:
+        message = "No safe database error message available."
     current_app.logger.error(
-        "Activity Log %s failed (%s, database code %s).",
+        "Activity Log %s failed (%s, database code %s, SQL state %s, "
+        "statement %s): %s",
         operation,
-        type(error).__name__,
-        getattr(error, "errno", None),
+        type(database_error).__name__,
+        getattr(database_error, "errno", None),
+        getattr(database_error, "sqlstate", None),
+        (
+            error.operation
+            if isinstance(error, ActivityLogQueryError)
+            else "unknown"
+        ),
+        message,
     )
     return jsonify({
         "success": False,

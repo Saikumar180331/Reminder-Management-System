@@ -195,6 +195,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             1,
             9,
             0,
+            1,
             tzinfo=ZoneInfo("America/New_York"),
         )
         self.items, self.rules, self.templates, self.due = due_reminders(
@@ -463,9 +464,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
     def test_prestartup_due_email_is_permanently_skipped(self):
         zone = ZoneInfo("America/New_York")
-        startup_at = datetime(2026, 12, 1, 9, 0, 1, tzinfo=zone)
+        startup_at = datetime(2026, 12, 1, 9, 0, 2, tzinfo=zone)
         result, cursor, _connection, send = self.run_email_scheduler(
-            now=datetime(2026, 12, 1, 9, 0, tzinfo=zone),
+            now=datetime(2026, 12, 1, 9, 0, 1, tzinfo=zone),
             startup_at=startup_at,
         )
 
@@ -1006,7 +1007,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             retry_cursor.queries[0],
         )
 
-    def test_expiry_datetime_blocks_delivery_at_the_expiry_in_both_runs(self):
+    def test_expiry_datetime_delivers_expiry_rule_at_exact_instant(self):
         item = dict(self.items[0])
         item["expiry_date"] = datetime(2026, 12, 1, 9, 0)
         item["created_at_timestamp"] = datetime(
@@ -1038,12 +1039,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                     run_type=run_type,
                 )
 
-                if run_type == "automatic":
-                    self.assertIsNone(result)
-                else:
-                    self.assertEqual(result["successfulNotifications"], 0)
-                self.assertEqual(send.call_count, 0)
-                self.assertEqual(cursor.records_created, [])
+                self.assertIsNotNone(result)
+                self.assertEqual(result["successfulNotifications"], 1)
+                self.assertEqual(send.call_count, 1)
 
     def test_item_added_one_day_before_expiry_generates_expiry_rule_not_daily(self):
         zone = ZoneInfo("America/New_York")
@@ -1116,7 +1114,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=now,
         )
 
-        self.assertEqual([rule["rule_code"] for _, rule in due], [])
+        self.assertEqual([rule["rule_code"] for _, rule in due], ["EXPIRY_DAY"])
         self.assertEqual(
             scheduler_model._scheduled_datetime(
                 datetime(2026, 3, 8, 3, 0, 0, 500000),
@@ -1139,11 +1137,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                     item["expiry_date"] = (
                         self.now.replace(tzinfo=None)
                         + timedelta(days=rule["interval_value"])
-                        + (
-                            timedelta(seconds=1)
-                            if rule["interval_value"] == 0
-                            else timedelta(0)
-                        )
                     )
                 item.update({
                     "email_recipient_id": 19,
@@ -1244,8 +1237,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
     def test_expiry_between_reservation_and_provider_prevents_email_delivery(self):
         zone = ZoneInfo("America/New_York")
-        now = datetime(2026, 12, 1, 9, 0, tzinfo=zone)
         expiry = datetime(2026, 12, 1, 9, 0, 5)
+        now = expiry
         item = dict(self.items[0])
         item["expiry_date"] = expiry
         calls = [0]
@@ -1256,7 +1249,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 now.astimezone(timezone.utc)
                 if calls[0] <= 3
                 else (expiry.replace(tzinfo=zone).astimezone(timezone.utc)
-                      + timedelta(seconds=1))
+                      + timedelta(seconds=40))
             )
             return value
 
@@ -3087,7 +3080,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "On Expiry Date",
         )
 
-    def test_configured_execution_time_is_applied_to_all_rule_types(self):
+    def test_expiry_clock_is_preserved_for_all_rule_types(self):
         expiry = datetime(2027, 12, 17, 17, 45)
         item = {
             "item_record_id": 11,
@@ -3113,7 +3106,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         for configured_item, rule in configured:
             with self.subTest(rule_code=rule["rule_code"]):
                 scheduled = configured_item["_scheduled_at"]
-                self.assertEqual(scheduled.time(), time(6, 30))
+                self.assertEqual(scheduled.time(), time(17, 45))
 
     def test_timezone_combination_and_retry_preserve_original_time(self):
         scheduled = scheduler_model._combine_scheduled_datetime(
@@ -3121,7 +3114,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
             time(6, 30),
         )
-        self.assertEqual(scheduled, datetime(2027, 3, 14, 6, 30))
+        self.assertEqual(scheduled, datetime(2027, 3, 14, 23, 59))
 
         utc_value = datetime(
             2027,
@@ -3136,7 +3129,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
             time(6, 30),
         )
-        self.assertEqual(converted, datetime(2027, 3, 14, 6, 30))
+        self.assertEqual(converted, datetime(2027, 3, 14, 21, 30))
 
         naive = datetime(2027, 3, 14, 23, 59)
         self.assertEqual(
@@ -3145,7 +3138,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 "America/New_York",
                 time(6, 30),
             ),
-            datetime(2027, 3, 14, 6, 30),
+            datetime(2027, 3, 14, 23, 59),
         )
 
         nonexistent = scheduler_model._combine_scheduled_datetime(
@@ -3153,14 +3146,14 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
             time(2, 30),
         )
-        self.assertEqual(nonexistent, datetime(2027, 3, 14, 3, 0))
+        self.assertEqual(nonexistent, datetime(2027, 3, 14, 12, 0))
 
         ambiguous = scheduler_model._combine_scheduled_datetime(
             datetime(2026, 11, 1, 12, 0),
             "America/New_York",
             time(1, 30),
         )
-        self.assertEqual(ambiguous, datetime(2026, 11, 1, 1, 30))
+        self.assertEqual(ambiguous, datetime(2026, 11, 1, 12, 0))
 
         retry_date = date(2027, 11, 18)
         retry_time = time(6, 30)

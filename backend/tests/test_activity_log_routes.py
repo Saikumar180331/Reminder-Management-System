@@ -3,6 +3,8 @@ import unittest
 from datetime import date
 from unittest.mock import patch
 
+from mysql.connector import ProgrammingError
+
 
 TEST_ENV = {
     "APP_ENV": "development",
@@ -187,6 +189,40 @@ class ActivityLogRouteTests(unittest.TestCase):
         self.assertTrue(response.is_json)
         self.assertFalse(response.get_json()["success"])
         self.assertIn("temporarily unavailable", response.get_json()["message"])
+
+    def test_query_errors_log_safe_driver_details_and_statement_stage(self):
+        self.authenticate()
+        database_error = ProgrammingError(
+            "Not enough parameters for the SQL statement "
+            "for value 'private@example.test'"
+        )
+        query_error = activity_log_routes.ActivityLogQueryError(
+            "fetch_page_records",
+            database_error,
+        )
+
+        with (
+            patch.object(
+                activity_log_routes,
+                "get_activity_log_page",
+                side_effect=query_error,
+            ),
+            patch.object(self.application.logger, "error") as log_error,
+        ):
+            response = self.client.get("/api/activity-logs?page=1&page_size=10")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.get_json()["message"],
+            "Activity Log data is temporarily unavailable.",
+        )
+        log_arguments = " ".join(
+            str(value) for value in log_error.call_args.args
+        )
+        self.assertIn("fetch_page_records", log_arguments)
+        self.assertIn("Not enough parameters", log_arguments)
+        self.assertIn("[redacted]", log_arguments)
+        self.assertNotIn("private@example.test", log_arguments)
 
 
 if __name__ == "__main__":

@@ -2,11 +2,20 @@ import json
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mysql.connector import Error as MySQLDatabaseError
+
 from database import get_db_connection
 
 
 class ActivityLogDatabaseUnavailableError(Exception):
     pass
+
+
+class ActivityLogQueryError(Exception):
+    def __init__(self, operation, database_error):
+        super().__init__(operation)
+        self.operation = operation
+        self.database_error = database_error
 
 
 class ActivityLogConfigurationError(Exception):
@@ -98,7 +107,7 @@ _ACTIVITY_EVENTS_SQL = """
             'failure_reason', rl.error_message,
             'reminder_rule', rr.name,
             'scheduled_date', DATE_FORMAT(rl.scheduled_date, '%Y-%m-%d'),
-            'scheduled_time', TIME_FORMAT(rl.scheduled_time, '%H:%i:%s'),
+            'scheduled_time', CAST(rl.scheduled_time AS CHAR),
             'timezone_snapshot', rl.timezone_snapshot,
             'retry_count', rl.retry_count
         ) AS details
@@ -164,6 +173,16 @@ def _get_connection():
             "Unable to connect to MySQL database."
         )
     return connection
+
+
+def _execute_activity_query(cursor, operation, query, params=None):
+    try:
+        if params is None:
+            cursor.execute(query)
+        else:
+            cursor.execute(query, params)
+    except MySQLDatabaseError as error:
+        raise ActivityLogQueryError(operation, error) from error
 
 
 def record_activity(
@@ -233,7 +252,9 @@ def reset_activity_logs():
 
 
 def _get_settings(cursor):
-    cursor.execute(
+    _execute_activity_query(
+        cursor,
+        "read_settings",
         "SELECT timezone, date_format FROM application_settings WHERE id = 1"
     )
     settings = cursor.fetchone()
@@ -395,14 +416,18 @@ def _serialize_event(row):
 
 def _fetch_page(cursor, filters, timezone, page, page_size):
     where, values = _where_clause(filters, timezone)
-    cursor.execute(
+    _execute_activity_query(
+        cursor,
+        "count_all_events",
         f"""
         SELECT COUNT(*) AS total
         FROM ({_ACTIVITY_EVENTS_SQL}) AS events
         """
     )
     total_records = int(cursor.fetchone()["total"])
-    cursor.execute(
+    _execute_activity_query(
+        cursor,
+        "count_filtered_events",
         f"""
         SELECT COUNT(*) AS total
         FROM ({_ACTIVITY_EVENTS_SQL}) AS events
@@ -413,7 +438,9 @@ def _fetch_page(cursor, filters, timezone, page, page_size):
     total = int(cursor.fetchone()["total"])
 
     offset = (page - 1) * page_size
-    cursor.execute(
+    _execute_activity_query(
+        cursor,
+        "fetch_page_records",
         f"""
         SELECT events.*
         FROM ({_ACTIVITY_EVENTS_SQL}) AS events
@@ -453,7 +480,9 @@ def get_activity_log_filter_options():
     cursor = connection.cursor(dictionary=True)
     try:
         timezone, date_format = _get_settings(cursor)
-        cursor.execute(
+        _execute_activity_query(
+            cursor,
+            "read_filter_options",
             f"""
             SELECT DISTINCT events.category, events.action
             FROM ({_ACTIVITY_EVENTS_SQL}) AS events
@@ -480,7 +509,9 @@ def get_activity_log_by_id(record_id):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
     try:
-        cursor.execute(
+        _execute_activity_query(
+            cursor,
+            "read_activity_record",
             f"""
             SELECT events.*
             FROM ({_ACTIVITY_EVENTS_SQL}) AS events
@@ -494,7 +525,9 @@ def get_activity_log_by_id(record_id):
 
         if event["record_kind"] == "reminder":
             reminder_id = int(record_id[2:])
-            cursor.execute(
+            _execute_activity_query(
+                cursor,
+                "read_delivery_attempts",
                 """
                 SELECT
                     attempt_number,
@@ -533,7 +566,9 @@ def export_activity_logs(filters):
     try:
         timezone, _ = _get_settings(cursor)
         where, values = _where_clause(filters, timezone)
-        cursor.execute(
+        _execute_activity_query(
+            cursor,
+            "count_export_records",
             f"""
             SELECT COUNT(*) AS total
             FROM ({_ACTIVITY_EVENTS_SQL}) AS events
@@ -545,7 +580,9 @@ def export_activity_logs(filters):
         if total > EXPORT_LIMIT:
             raise ActivityLogExportTooLargeError
 
-        cursor.execute(
+        _execute_activity_query(
+            cursor,
+            "fetch_export_records",
             f"""
             SELECT events.*
             FROM ({_ACTIVITY_EVENTS_SQL}) AS events

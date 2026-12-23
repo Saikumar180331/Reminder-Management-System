@@ -18,6 +18,7 @@ TEST_ENV = {
 os.environ.update(TEST_ENV)
 
 import app as backend_app
+import models.dashboard_model as dashboard_model
 import models.reminder_log_model as reminder_log_model
 import routes.dashboard_routes as dashboard_routes
 import routes.reminder_log_routes as reminder_log_routes
@@ -65,6 +66,69 @@ class DashboardReminderLogRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["summary"], summary)
+
+    def test_dashboard_query_keeps_unassigned_items_and_counts_sent_deliveries(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {
+                "organization_name": "Test",
+                "timezone": "America/New_York",
+                "date_format": "MM/DD/YYYY",
+                "reminders_enabled": 1,
+            },
+            {
+                "total_employees": 1,
+                "total_items": 1,
+                "active_recipients": 0,
+                "expired_items": 0,
+                "expiring_soon": 1,
+                "upcoming_expiries": 1,
+                "reminder_processing_records": 1,
+                "successful_delivery_attempts": 1,
+                "failed_delivery_attempts": 0,
+            },
+        ]
+        cursor.fetchall.side_effect = [
+            [{
+                "id": 11,
+                "item_id": "ITEM-11",
+                "item_name": "Unassigned item",
+                "category": "License",
+                "employee_id": None,
+                "employee_name": None,
+                "expiry_date": date(2027, 1, 1),
+            }],
+            [{
+                "id": 11,
+                "item_id": "ITEM-11",
+                "item_name": "Unassigned item",
+                "category": "License",
+                "employee_id": None,
+                "employee_name": None,
+                "expiry_date": date(2027, 1, 1),
+            }],
+        ]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+
+        with patch.object(
+            dashboard_model,
+            "_get_connection",
+            return_value=connection,
+        ):
+            result = dashboard_model.get_dashboard_summary()
+
+        queries = [call.args[0].lower() for call in cursor.execute.call_args_list]
+        self.assertTrue(any(
+            "left join employees as e" in query
+            for query in queries
+        ))
+        self.assertTrue(any(
+            "status in ('sent', 'delivered')" in query
+            for query in queries
+        ))
+        self.assertEqual(result["upcomingDeadlines"][0]["itemId"], "ITEM-11")
+        self.assertEqual(result["timelineItems"][0]["item_id"], "ITEM-11")
 
     def test_reminder_log_filters_are_validated_and_passed_to_model(self):
         self.authenticate()

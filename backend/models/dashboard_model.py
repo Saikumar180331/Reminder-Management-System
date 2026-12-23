@@ -68,7 +68,7 @@ def get_dashboard_summary():
                 (SELECT COUNT(*) FROM reminder_log)
                     AS reminder_processing_records,
                 (SELECT COUNT(*) FROM reminder_log_attempts
-                    WHERE status = 'delivered')
+                    WHERE status IN ('sent', 'delivered'))
                     AS successful_delivery_attempts,
                 (SELECT COUNT(*) FROM reminder_log_attempts
                     WHERE status = 'failed')
@@ -90,7 +90,7 @@ def get_dashboard_summary():
                 i.id, i.item_id, i.item_name, i.category, i.employee_id,
                 e.name AS employee_name, i.expiry_date
             FROM items AS i
-            JOIN employees AS e ON e.id = i.employee_id
+            LEFT JOIN employees AS e ON e.id = i.employee_id
             WHERE i.expiry_date >= %s AND i.expiry_date <= %s
             ORDER BY i.expiry_date, i.id
             LIMIT 25
@@ -128,7 +128,7 @@ def get_dashboard_summary():
                 i.id, i.item_id, i.item_name, i.category, i.employee_id,
                 e.name AS employee_name, i.expiry_date
             FROM items AS i
-            JOIN employees AS e ON e.id = i.employee_id
+            LEFT JOIN employees AS e ON e.id = i.employee_id
             WHERE i.expiry_date >= %s AND i.expiry_date <= %s
             ORDER BY i.expiry_date, i.id
             """,

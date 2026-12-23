@@ -4,9 +4,12 @@ from datetime import date
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from mysql.connector import ProgrammingError
+
 import models.activity_log_model as activity_log_model
 from models.activity_log_model import (
     _ACTIVITY_EVENTS_SQL,
+    ActivityLogQueryError,
     _date_range_bounds,
     _serialize_event,
     _sanitize_details,
@@ -93,6 +96,26 @@ class ActivityLogModelTests(unittest.TestCase):
         self.assertIn("CONCAT('R-', rl.id) AS id", _ACTIVITY_EVENTS_SQL)
         self.assertIn("rl.status AS notification_status", _ACTIVITY_EVENTS_SQL)
         self.assertIn("rl.error_message AS failure_reason", _ACTIVITY_EVENTS_SQL)
+        self.assertIn("CAST(rl.scheduled_time AS CHAR)", _ACTIVITY_EVENTS_SQL)
+        self.assertNotIn("%s", _ACTIVITY_EVENTS_SQL)
+
+    def test_activity_query_errors_retain_only_operation_and_driver_error(self):
+        cursor = Mock()
+        database_error = ProgrammingError(
+            "Not enough parameters for the SQL statement"
+        )
+        cursor.execute.side_effect = database_error
+
+        with self.assertRaises(ActivityLogQueryError) as raised:
+            activity_log_model._execute_activity_query(
+                cursor,
+                "fetch_page_records",
+                "SELECT %s",
+                (1,),
+            )
+
+        self.assertEqual(raised.exception.operation, "fetch_page_records")
+        self.assertIs(raised.exception.database_error, database_error)
 
     def test_record_activity_uses_parameterized_insert(self):
         class Cursor:
