@@ -250,6 +250,42 @@ class DashboardReminderLogRouteTests(unittest.TestCase):
         self.assertTrue(all("rl.status IN" not in query for query in queries))
         self.assertTrue(all("rl.status <> 'skipped'" in query for query in queries))
 
+    def test_reminder_log_pagination_preserves_filtered_count_and_page_offsets(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = {"total": 41}
+        cursor.fetchall.return_value = [{"id": 41}]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        filters = {
+            "search": "",
+            "status": "sent",
+            "channel": "email",
+            "exclude_skipped": False,
+            "reminder_date_from": None,
+            "reminder_date_to": None,
+            "expiry_date_from": None,
+            "expiry_date_to": None,
+            "page": 3,
+            "page_size": 20,
+        }
+
+        with patch.object(
+            reminder_log_model,
+            "_get_connection",
+            return_value=connection,
+        ):
+            result = reminder_log_model.get_reminder_logs(filters)
+
+        self.assertEqual(result["total"], 41)
+        self.assertEqual(result["page"], 3)
+        self.assertEqual(result["pageSize"], 20)
+        self.assertEqual(result["totalPages"], 3)
+        self.assertEqual(result["records"], [{"id": "41"}])
+        self.assertEqual(
+            cursor.execute.call_args_list[1].args[1][-2:],
+            (20, 40),
+        )
+
     def test_reminder_log_details_can_load_processing_records(self):
         cursor = Mock()
         cursor.fetchone.return_value = None

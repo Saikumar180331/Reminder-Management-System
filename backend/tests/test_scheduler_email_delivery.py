@@ -437,7 +437,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             )
         )
 
-    def test_precreation_reminder_is_skipped_for_email(self):
+    def test_precreation_reminder_is_not_persisted_for_email(self):
         zone = ZoneInfo("America/New_York")
         item = dict(self.items[0])
         item.update({
@@ -454,12 +454,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=datetime(2026, 12, 21, 17, 3, tzinfo=zone),
         )
 
-        self.assertEqual(cursor.records_created[0]["status"], "skipped")
-        self.assertIn(
-            "before the item was created",
-            cursor.records_created[0]["error_message"],
-        )
-        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(cursor.records_created, [])
+        self.assertIsNone(result)
         send.assert_not_called()
 
     def test_prestartup_due_email_is_permanently_skipped(self):
@@ -521,7 +517,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         ))
         send.assert_not_called()
 
-    def test_reminder_before_expiry_schedule_change_is_skipped_for_email(self):
+    def test_reminder_before_expiry_schedule_change_is_not_persisted_for_email(self):
         zone = ZoneInfo("America/New_York")
         item = dict(self.items[0])
         item.update({
@@ -538,12 +534,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=datetime(2026, 12, 22, 11, 0, tzinfo=zone),
         )
 
-        self.assertEqual(cursor.records_created[0]["status"], "skipped")
-        self.assertIn(
-            "expiry schedule was last changed",
-            cursor.records_created[0]["error_message"],
-        )
-        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(cursor.records_created, [])
+        self.assertIsNone(result)
         send.assert_not_called()
 
     def test_schedule_change_after_due_lookup_blocks_email_before_provider(self):
@@ -802,7 +794,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["batchNextOffset"], len(self.items))
         send.assert_not_called()
 
-    def test_existing_historical_skip_is_reported_in_empty_batch_result(self):
+    def test_existing_historical_skip_is_left_unchanged(self):
         zone = ZoneInfo("America/New_York")
         item = dict(self.items[0])
         item.update({
@@ -834,12 +826,9 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             item_batch_size=100,
         )
 
-        self.assertEqual(result["remindersFound"], 1)
-        self.assertEqual(len(result["skippedReminders"]), 1)
-        self.assertIn(
-            "before the item was created",
-            result["skippedReminders"][0]["reason"],
-        )
+        self.assertEqual(result["remindersFound"], 0)
+        self.assertEqual(result["skippedReminders"], [])
+        self.assertEqual(existing["status"], "skipped")
         self.assertEqual(cursor.records_created, [])
         send.assert_not_called()
 
@@ -1057,6 +1046,33 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         self.assertIn("DAILY", codes)
         self.assertNotIn("EXPIRY_DAY", codes)
 
+    def test_item_created_before_daily_reminder_time_keeps_occurrence_eligible(self):
+        zone = ZoneInfo("America/New_York")
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2027, 3, 26, 9, 0),
+            "created_at_timestamp": datetime(
+                2027, 3, 23, 8, 0, tzinfo=zone
+            ).timestamp(),
+        }
+        daily_rule = next(
+            rule for rule in self.reminder_rules()
+            if rule["rule_code"] == "DAILY"
+        )
+
+        due = scheduler_model._expand_due_reminders(
+            [item],
+            [daily_rule],
+            datetime(2027, 3, 23, 9, 0, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+
+        self.assertEqual(
+            [scheduler_model._scheduled_datetime_for(*entry) for entry in due],
+            [datetime(2027, 3, 23, 9, 0)],
+        )
+
     def test_item_added_fourteen_days_before_expiry_generates_daily_rule(self):
         zone = ZoneInfo("America/New_York")
         now = datetime(2026, 12, 1, 9, 0, tzinfo=zone)
@@ -1069,6 +1085,126 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
 
         daily_codes = [rule["rule_code"] for _, rule in due if rule["rule_code"] == "DAILY"]
         self.assertEqual(set(daily_codes), {"DAILY"})
+
+    def test_historical_occurrences_are_filtered_but_future_daily_and_expiry_remain(self):
+        zone = ZoneInfo("America/New_York")
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2027, 3, 26, 9, 0),
+            "created_at_timestamp": datetime(
+                2027, 3, 23, 10, 23, tzinfo=zone
+            ).timestamp(),
+        }
+        rules = self.reminder_rules()
+
+        historical = scheduler_model._expand_due_reminders(
+            [item],
+            rules,
+            datetime(2027, 3, 23, 10, 23, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(historical, [])
+
+        future_daily = scheduler_model._expand_due_reminders(
+            [item],
+            rules,
+            datetime(2027, 3, 24, 9, 0, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(
+            [
+                (rule["rule_code"], scheduler_model._scheduled_datetime_for(
+                    candidate,
+                    rule,
+                ))
+                for candidate, rule in future_daily
+            ],
+            [("DAILY", datetime(2027, 3, 24, 9, 0))],
+        )
+
+        expiry_day = scheduler_model._expand_due_reminders(
+            [item],
+            rules,
+            datetime(2027, 3, 26, 9, 0, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(
+            [rule["rule_code"] for _, rule in expiry_day],
+            ["EXPIRY_DAY"],
+        )
+
+    def test_reported_daily_example_skips_december_23_and_keeps_expiry_occurrence(self):
+        zone = ZoneInfo("America/New_York")
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2026, 12, 24, 9, 0),
+            "created_at_timestamp": datetime(
+                2026, 12, 23, 10, 23, tzinfo=zone
+            ).timestamp(),
+        }
+        rules = self.reminder_rules()
+
+        created_day = scheduler_model._expand_due_reminders(
+            [item],
+            rules,
+            datetime(2026, 12, 23, 10, 23, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(created_day, [])
+
+        expiry_day = scheduler_model._expand_due_reminders(
+            [item],
+            rules,
+            datetime(2026, 12, 24, 9, 0, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(
+            [rule["rule_code"] for _, rule in expiry_day],
+            ["EXPIRY_DAY"],
+        )
+
+    def test_daily_occurrence_before_latest_schedule_change_is_not_generated(self):
+        zone = ZoneInfo("America/New_York")
+        item = {
+            "item_record_id": 11,
+            "expiry_date": datetime(2027, 3, 26, 9, 0),
+            "created_at_timestamp": datetime(
+                2027, 1, 1, tzinfo=zone
+            ).timestamp(),
+            "expiry_schedule_changed_timestamp": datetime(
+                2027, 3, 23, 10, 30, tzinfo=zone
+            ).timestamp(),
+        }
+        daily_rule = next(
+            rule for rule in self.reminder_rules()
+            if rule["rule_code"] == "DAILY"
+        )
+
+        due = scheduler_model._expand_due_reminders(
+            [item],
+            [daily_rule],
+            datetime(2027, 3, 23, 10, 31, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(due, [])
+
+        next_day = scheduler_model._expand_due_reminders(
+            [item],
+            [daily_rule],
+            datetime(2027, 3, 24, 9, 0, tzinfo=zone),
+            "America/New_York",
+            time(9, 0),
+        )
+        self.assertEqual(
+            [scheduler_model._scheduled_datetime_for(*entry) for entry in next_day],
+            [datetime(2027, 3, 24, 9, 0)],
+        )
 
     def test_item_added_several_months_before_expiry_keeps_future_rules_eligible(self):
         zone = ZoneInfo("America/New_York")
