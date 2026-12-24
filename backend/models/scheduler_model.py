@@ -416,15 +416,13 @@ def _get_item_configuration_delivery_error(cursor, reservation, channel):
         }
     cursor.execute(
         f"""
-        SELECT selected.recipient_id
-        FROM item_reminder_recipients AS selected
-        JOIN recipients
-            ON recipients.id = selected.recipient_id
+        SELECT recipients.id AS recipient_id
+        FROM recipients
         JOIN items
-            ON items.id = selected.item_record_id
+            ON items.id = recipients.item_record_id
             AND items.company_id = recipients.company_id
-        WHERE selected.item_record_id = %s
-            AND selected.recipient_id = %s
+        WHERE recipients.item_record_id = %s
+            AND recipients.id = %s
             AND recipients.status = 'active'
             AND recipients.{channel}_enabled = 1
         """,
@@ -1060,7 +1058,7 @@ def _attach_email_recipients(cursor, items):
     for offset in range(0, len(pairs), batch_size):
         batch = pairs[offset:offset + batch_size]
         pair_conditions = " OR ".join(
-            "(recipients.company_id = %s AND selected.item_record_id = %s)"
+            "(recipients.company_id = %s AND recipients.item_record_id = %s)"
             for _ in batch
         )
         values = tuple(value for pair in batch for value in pair)
@@ -1069,15 +1067,13 @@ def _attach_email_recipients(cursor, items):
             SELECT
                 recipients.id AS email_recipient_id,
                 recipients.company_id,
-                selected.item_record_id,
+                recipients.item_record_id,
                 recipients.status AS email_recipient_status,
                 recipients.email_enabled AS email_recipient_enabled,
                 recipients.employee_id AS email_recipient_employee_id
-            FROM item_reminder_recipients AS selected
-            JOIN recipients
-                ON recipients.id = selected.recipient_id
+            FROM recipients
             WHERE {pair_conditions}
-            ORDER BY recipients.company_id, selected.item_record_id, recipients.id
+            ORDER BY recipients.company_id, recipients.item_record_id, recipients.id
             """,
             values,
         )
@@ -1141,17 +1137,38 @@ def _attach_email_recipients(cursor, items):
                 int(recipient["email_recipient_id"]),
             )
 
-        selected = min(candidates, key=rank)
+        ranked = sorted(candidates, key=rank)
+        eligible = [
+            recipient
+            for recipient in ranked
+            if recipient["email_recipient_status"] == "active"
+            and _database_boolean(
+                recipient["email_recipient_enabled"],
+                "recipients.email_enabled",
+            )
+            and recipient["email_recipient_addresses"]
+        ]
+        selected_recipients = eligible or ranked[:1]
+        first = selected_recipients[0]
+        all_addresses = []
+        all_recipient_ids = []
+        for recipient in selected_recipients:
+            recipient_id = recipient["email_recipient_id"]
+            all_recipient_ids.append(recipient_id)
+            for address in recipient["email_recipient_addresses"]:
+                if address not in all_addresses:
+                    all_addresses.append(address)
         item.update({
-            "email_recipient_id": selected["email_recipient_id"],
-            "email_recipient_email": selected["email_recipient_email"],
-            "email_recipient_addresses": selected["email_recipient_addresses"],
-            "email_recipient_status": selected["email_recipient_status"],
+            "email_recipient_id": first["email_recipient_id"],
+            "email_recipient_ids": all_recipient_ids,
+            "email_recipient_email": all_addresses[0] if all_addresses else None,
+            "email_recipient_addresses": all_addresses,
+            "email_recipient_status": first["email_recipient_status"],
             "email_recipient_enabled": _database_boolean(
-                selected["email_recipient_enabled"],
+                first["email_recipient_enabled"],
                 "recipients.email_enabled",
             ),
-            "email_recipient_employee_id": selected.get(
+            "email_recipient_employee_id": first.get(
                 "email_recipient_employee_id"
             ),
         })
@@ -1210,19 +1227,6 @@ def _load_item_reminder_configurations(cursor, items):
         item = items_by_id.get(row["item_record_id"])
         if item is not None:
             item["reminder_rule_ids"].add(row["reminder_rule_id"])
-
-    cursor.execute(
-        f"""
-        SELECT item_record_id, recipient_id
-        FROM item_reminder_recipients
-        WHERE item_record_id IN ({placeholders})
-        """,
-        tuple(item_ids),
-    )
-    for row in cursor.fetchall() or []:
-        item = items_by_id.get(row["item_record_id"])
-        if item is not None:
-            item["selected_recipient_ids"].append(row["recipient_id"])
 
 
 def _load_supported_reminder_rules(cursor):
@@ -1317,9 +1321,8 @@ def get_upcoming_reminders(filters):
             LEFT JOIN (
                 SELECT
                     candidate.*,
-                    selected.item_record_id AS selected_item_record_id,
                     ROW_NUMBER() OVER (
-                        PARTITION BY selected.item_record_id
+                        PARTITION BY candidate.item_record_id
                         ORDER BY
                             CASE
                                 WHEN candidate.status = 'active'
@@ -1331,11 +1334,9 @@ def get_upcoming_reminders(filters):
                             candidate.id
                     ) AS recipient_rank
                 FROM recipients AS candidate
-                JOIN item_reminder_recipients AS selected
-                    ON selected.recipient_id = candidate.id
             ) AS sr
                 ON sr.company_id = i.company_id
-                AND sr.selected_item_record_id = i.id
+                AND sr.item_record_id = i.id
                 AND sr.recipient_rank = 1
             LEFT JOIN companies AS c ON c.id = i.company_id
             CROSS JOIN scheduler_settings AS ss
@@ -1568,9 +1569,8 @@ def _get_due_reminders(
         LEFT JOIN (
             SELECT
                 candidate.*,
-                selected.item_record_id AS selected_item_record_id,
                 ROW_NUMBER() OVER (
-                    PARTITION BY selected.item_record_id
+                    PARTITION BY candidate.item_record_id
                     ORDER BY
                         CASE
                             WHEN candidate.status = 'active'
@@ -1582,11 +1582,9 @@ def _get_due_reminders(
                         candidate.id
                 ) AS recipient_rank
             FROM recipients AS candidate
-            JOIN item_reminder_recipients AS selected
-                ON selected.recipient_id = candidate.id
         ) AS sr
             ON sr.company_id = i.company_id
-            AND sr.selected_item_record_id = i.id
+            AND sr.item_record_id = i.id
             AND sr.recipient_rank = 1
         LEFT JOIN employees AS slack_employee ON slack_employee.id = sr.employee_id
         LEFT JOIN companies AS c ON c.id = i.company_id

@@ -8,14 +8,3 @@ export const ITEM_REMINDER_RULES = [
   { code: "DAILY", label: "Daily Reminder" },
   { code: "EXPIRY_DAY", label: "On Expiry Date" }
 ];
-
-export function recipientLabel(recipient) {
-  const identity = recipient.employeeName || recipient.email || "Company recipient";
-  const destinations = [
-    recipient.channels?.email ? "Email" : "",
-    recipient.channels?.slack ? "Slack" : ""
-  ].filter(Boolean);
-  return destinations.length
-    ? `${identity} (${destinations.join(", ")})`
-    : identity;
-}

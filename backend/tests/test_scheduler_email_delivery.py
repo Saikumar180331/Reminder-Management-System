@@ -132,7 +132,7 @@ class UpcomingEmailPreviewCursor:
                 "item_record_id": 11,
                 "reminder_rule_id": 3,
             }]
-        elif "from item_reminder_recipients as selected" in sql:
+        elif "from recipients" in sql and "recipients.item_record_id" in sql:
             self.result = [{
                 "email_recipient_id": 19,
                 "company_id": 3,
@@ -140,11 +140,6 @@ class UpcomingEmailPreviewCursor:
                 "email_recipient_status": "active",
                 "email_recipient_enabled": 1,
                 "email_recipient_employee_id": None,
-            }]
-        elif "from item_reminder_recipients" in sql:
-            self.result = [{
-                "item_record_id": 11,
-                "recipient_id": 19,
             }]
         elif "from recipients" in sql and "where (company_id = %s" in sql:
             self.result = [{
@@ -2526,7 +2521,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         scheduler_model._attach_email_recipients(cursor, [item])
 
         self.assertIn(
-            "where (recipients.company_id = %s and selected.item_record_id = %s)",
+            "where (recipients.company_id = %s and recipients.item_record_id = %s)",
             cursor.query_history[0][0],
         )
         self.assertNotIn("email,", cursor.query_history[0][0])

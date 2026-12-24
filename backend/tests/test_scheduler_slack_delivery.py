@@ -619,20 +619,6 @@ class UpcomingCursor:
                 "item_record_id": 11,
                 "reminder_rule_id": 8,
             }]
-        elif "from item_reminder_recipients as selected" in sql:
-            self.result = [{
-                "email_recipient_id": 8,
-                "company_id": 3,
-                "item_record_id": 11,
-                "email_recipient_status": "active",
-                "email_recipient_enabled": 0,
-                "email_recipient_employee_id": None,
-            }]
-        elif "from item_reminder_recipients" in sql:
-            self.result = [{
-                "item_record_id": 11,
-                "recipient_id": 8,
-            }]
         elif "select channel, enabled from notification_templates" in sql:
             self.result = [
                 {"channel": "slack", "enabled": 1},
@@ -709,10 +695,6 @@ class QuerySequenceCursor:
                 for item_id in self.item_ids
                 for rule_id in self.selected_rule_ids
             ]
-        elif "from item_reminder_recipients as selected" in sql:
-            self.result = []
-        elif "from item_reminder_recipients" in sql:
-            self.result = []
         elif "from recipient_email_addresses as rea" in sql:
             self.result = []
         else:
@@ -2444,7 +2426,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         )
 
         self.assertEqual(items, [item])
-        self.assertEqual(len(cursor.queries), 6)
+        self.assertEqual(len(cursor.queries), 5)
 
     def test_slack_due_selection_excludes_occurrences_before_item_creation(self):
         zone = ZoneInfo("America/New_York")
@@ -3215,7 +3197,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["records"][0]["channels"], ["slack"])
         self.assertEqual(result["records"][0]["timezone"], "America/New_York")
         self.assertIn("sr.company_id = i.company_id", fake_cursor.item_query)
-        self.assertIn("sr.selected_item_record_id = i.id", fake_cursor.item_query)
+        self.assertIn("sr.item_record_id = i.id", fake_cursor.item_query)
         self.assertNotIn("c.slack_channel", fake_cursor.item_query)
         self.assertNotIn(
             "reminder_rule_activation",
@@ -3233,7 +3215,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             query for query in due_cursor.queries if "from items as i" in query
         )
         self.assertIn("sr.company_id = i.company_id", due_query)
-        self.assertIn("sr.selected_item_record_id = i.id", due_query)
+        self.assertIn("sr.item_record_id = i.id", due_query)
         self.assertIn("sr.slack_channel", due_query)
         self.assertIn(
             "expiry_schedule_changed_timestamp",

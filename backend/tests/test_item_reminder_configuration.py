@@ -46,7 +46,6 @@ def valid_item_payload():
         "reminder_rule_codes": ["6_MONTHS", "DAILY"],
         "reminder_time": "09:00",
         "notification_channels": ["email", "slack"],
-        "recipient_ids": ["19", 20],
     }
 
 
@@ -90,7 +89,6 @@ class ItemReminderConfigurationTests(unittest.TestCase):
                 "reminder_rule_codes": ["6_MONTHS", "DAILY"],
                 "reminder_time": "09:00:00",
                 "notification_channels": ["email", "slack"],
-                "recipient_ids": [19, 20],
             },
         )
 
@@ -107,13 +105,12 @@ class ItemReminderConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _validate_item_payload(payload)
 
-    def test_saved_rules_recipients_and_channels_are_scoped_to_the_item(self):
+    def test_saved_rules_and_channels_are_scoped_to_the_item(self):
         cursor = ConfigurationCursor()
         configuration = {
             "reminder_rule_codes": ["6_MONTHS", "DAILY"],
             "reminder_time": "09:00:00",
             "notification_channels": ["email", "slack"],
-            "recipient_ids": [19, 20],
         }
 
         item_model._save_item_reminder_configuration(
@@ -128,11 +125,6 @@ class ItemReminderConfigurationTests(unittest.TestCase):
             for query, params in cursor.queries
             if query.startswith("insert into item_reminder_rules")
         ]
-        recipient_inserts = [
-            params
-            for query, params in cursor.queries
-            if query.startswith("insert into item_reminder_recipients")
-        ]
         settings = next(
             params
             for query, params in cursor.queries
@@ -140,19 +132,7 @@ class ItemReminderConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(settings, (41, datetime.strptime("09:00:00", "%H:%M:%S").time(), 1, 1))
         self.assertEqual(inserts, [(41, 1), (41, 2)])
-        self.assertEqual(recipient_inserts, [(41, 19), (41, 20)])
-        self.assertTrue(all(params[0] == 41 for params in inserts + recipient_inserts))
-
-    def test_recipient_from_another_company_is_rejected(self):
-        cursor = ConfigurationCursor(recipient_company_id=9)
-
-        with self.assertRaisesRegex(ValueError, "active and belong"):
-            item_model._save_item_reminder_configuration(
-                cursor,
-                41,
-                3,
-                {"recipient_ids": [19]},
-            )
+        self.assertTrue(all(params[0] == 41 for params in inserts))
 
     def test_scheduler_generates_only_selected_rule_and_honors_item_time(self):
         item = {
@@ -389,7 +369,6 @@ class ItemReminderConfigurationTests(unittest.TestCase):
         for table in (
             "item_reminder_settings",
             "item_reminder_rules",
-            "item_reminder_recipients",
         ):
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", sql)
         for code in RULE_CODES:
@@ -397,7 +376,6 @@ class ItemReminderConfigurationTests(unittest.TestCase):
                 self.assertIn(code, sql)
         self.assertIn("INSERT IGNORE INTO item_reminder_settings", sql)
         self.assertIn("INSERT IGNORE INTO item_reminder_rules", sql)
-        self.assertIn("INSERT IGNORE INTO item_reminder_recipients", sql)
         self.assertNotIn("alter table reminder_log_attempts", sql.lower())
         self.assertIn("validation_status", sql.lower())
         self.assertEqual(

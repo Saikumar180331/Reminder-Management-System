@@ -229,23 +229,6 @@ CREATE TABLE IF NOT EXISTS item_reminder_rules (
   DEFAULT CHARACTER SET=utf8mb4
   COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS item_reminder_recipients (
-    item_record_id INT NOT NULL,
-    recipient_id BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (item_record_id, recipient_id),
-    KEY idx_item_reminder_recipients_recipient (recipient_id, item_record_id),
-    CONSTRAINT fk_item_reminder_recipients_item
-        FOREIGN KEY (item_record_id)
-        REFERENCES items(id)
-        ON DELETE CASCADE,
-    CONSTRAINT fk_item_reminder_recipients_recipient
-        FOREIGN KEY (recipient_id)
-        REFERENCES recipients(id)
-        ON DELETE RESTRICT
-) ENGINE=InnoDB
-  DEFAULT CHARACTER SET=utf8mb4
-  COLLATE=utf8mb4_0900_ai_ci;
-
 
 
 USE reminder_management;

@@ -4,9 +4,8 @@ import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Save, Package } from "lucide-react";
 import { apiFetch } from "../../services/apiClient";
 import { getCalendarSettings } from "../../services/calendarService";
-import { getRecipients } from "../../services/recipientApiService";
 import { normalizeDateTimeInput } from "../../utils/dateUtils";
-import { ITEM_REMINDER_RULES, recipientLabel } from "./reminderOptions";
+import { ITEM_REMINDER_RULES } from "./reminderOptions";
 import "../../styles/items.css";
 
 const EMPLOYEE_API = "/api/employees";
@@ -33,9 +32,6 @@ function AddItem() {
   const [loadingCompanies, setLoadingCompanies] = useState(true);
   const [companyError, setCompanyError] = useState("");
   const [appTimezone, setAppTimezone] = useState("");
-  const [recipients, setRecipients] = useState([]);
-  const [recipientError, setRecipientError] = useState("");
-
   const [formData, setFormData] = useState({
     item_name: "",
     category: "",
@@ -45,8 +41,7 @@ function AddItem() {
     expiry_date: "",
     reminder_rule_codes: [],
     reminder_time: "",
-    notification_channels: [],
-    recipient_ids: []
+    notification_channels: []
   });
 
   const [error, setError] = useState("");
@@ -62,26 +57,6 @@ function AddItem() {
       .catch(settingsError => {
         if (active) {
           setError(settingsError.message || "Unable to load application timezone.");
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    getRecipients({ status: "active" })
-      .then(loadedRecipients => {
-        if (active) setRecipients(loadedRecipients);
-      })
-      .catch(loadError => {
-        if (active) {
-          setRecipientError(
-            loadError instanceof Error
-              ? loadError.message
-              : "Unable to load recipients."
-          );
         }
       });
     return () => {
@@ -159,8 +134,7 @@ function AddItem() {
 
     setFormData(prev => ({
       ...prev,
-      [name]: value,
-      ...(name === "company_id" ? { recipient_ids: [] } : {})
+      [name]: value
     }));
 
     setError("");
@@ -189,8 +163,7 @@ function AddItem() {
       expiry_date,
       reminder_rule_codes,
       reminder_time,
-      notification_channels,
-      recipient_ids
+      notification_channels
     } = formData;
 
     const issueDateTime = normalizeDateTimeInput(issue_date);
@@ -217,11 +190,6 @@ function AddItem() {
       return;
     }
 
-    if (notification_channels.length > 0 && recipient_ids.length === 0) {
-      setError("Select at least one recipient for the chosen notification channels.");
-      return;
-    }
-
     if (employee_id && !employees.some(
       emp => String(emp.id) === String(employee_id)
     )) {
@@ -245,8 +213,7 @@ function AddItem() {
           expiry_date: expiryDateTime,
           reminder_rule_codes,
           reminder_time: reminder_time || null,
-          notification_channels,
-          recipient_ids
+          notification_channels
         })
       });
       const result = await response.json();
@@ -442,7 +409,7 @@ function AddItem() {
           <section className="item-reminder-config" aria-labelledby="item-reminder-heading">
             <div className="item-reminder-heading">
               <h3 id="item-reminder-heading">Reminder Configuration</h3>
-              <p>Choose rules, an optional time override, channels, and company recipients.</p>
+              <p>Choose rules, an optional time override, and notification channels.</p>
             </div>
             <fieldset className="item-reminder-fieldset">
               <legend>Reminder rules</legend>
@@ -486,35 +453,6 @@ function AddItem() {
                 </div>
               </fieldset>
             </div>
-            <fieldset className="item-reminder-fieldset">
-              <legend>Recipients</legend>
-              {recipientError ? (
-                <small className="item-field-error">{recipientError}</small>
-              ) : (
-                <div className="item-reminder-options item-recipient-options">
-                  {recipients
-                    .filter(recipient => recipient.companyId === String(formData.company_id))
-                    .map(recipient => (
-                      <label key={recipient.id} className="item-reminder-option">
-                        <input
-                          type="checkbox"
-                          checked={formData.recipient_ids.includes(String(recipient.id))}
-                          onChange={() => toggleSelection("recipient_ids", String(recipient.id))}
-                        />
-                        <span>{recipientLabel(recipient)}</span>
-                      </label>
-                    ))}
-                  {!formData.company_id && (
-                    <small>Select a company to view its recipients.</small>
-                  )}
-                  {formData.company_id && !recipients.some(
-                    recipient => recipient.companyId === String(formData.company_id)
-                  ) && (
-                    <small>No recipients are configured for this company yet. You can add recipients after saving the item.</small>
-                  )}
-                </div>
-              )}
-            </fieldset>
           </section>
 
           <div className="item-form-actions">

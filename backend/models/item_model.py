@@ -96,19 +96,6 @@ def _fetch_item_reminder_configuration(cursor, item_record_id):
         row["rule_code"]
         for row in (cursor.fetchall() or [])
     ]
-    cursor.execute(
-        """
-        SELECT recipient_id
-        FROM item_reminder_recipients
-        WHERE item_record_id = %s
-        ORDER BY recipient_id
-        """,
-        (item_record_id,),
-    )
-    recipient_ids = [
-        str(row["recipient_id"])
-        for row in (cursor.fetchall() or [])
-    ]
     reminder_time = _time_as_iso(settings.get("reminder_time"))
     return {
         "reminder_rule_codes": rule_codes,
@@ -118,7 +105,6 @@ def _fetch_item_reminder_configuration(cursor, item_record_id):
             for channel in ("email", "slack")
             if settings.get(f"{channel}_enabled", False) in (True, 1, "1")
         ],
-        "recipient_ids": recipient_ids,
     }
 
 
@@ -241,49 +227,6 @@ def _save_item_reminder_configuration(
                     VALUES (%s, %s)
                     """,
                     (item_record_id, rules_by_code[rule_code]),
-                )
-
-    if "recipient_ids" in configuration or is_new:
-        recipient_ids = configuration.get(
-            "recipient_ids",
-            existing.get("recipient_ids", []),
-        )
-        cursor.execute(
-            "DELETE FROM item_reminder_recipients WHERE item_record_id = %s",
-            (item_record_id,),
-        )
-        if recipient_ids:
-            placeholders = ", ".join(["%s"] * len(recipient_ids))
-            cursor.execute(
-                f"""
-                SELECT id, company_id, status
-                FROM recipients
-                WHERE id IN ({placeholders})
-                """,
-                tuple(recipient_ids),
-            )
-            valid_recipients = {
-                str(row["id"])
-                for row in (cursor.fetchall() or [])
-                if (
-                    row["company_id"] == company_id
-                    and row["status"] == "active"
-                )
-            }
-            if valid_recipients != {str(value) for value in recipient_ids}:
-                raise ValueError(
-                    "Selected recipients must be active and belong to the item's company."
-                )
-            for recipient_id in recipient_ids:
-                cursor.execute(
-                    """
-                    INSERT INTO item_reminder_recipients (
-                        item_record_id,
-                        recipient_id
-                    )
-                    VALUES (%s, %s)
-                    """,
-                    (item_record_id, recipient_id),
                 )
 
 
@@ -651,11 +594,6 @@ def update_item(
         _require_employee(cursor, employee_id)
         if reminder_configuration is not None:
             reminder_configuration = dict(reminder_configuration)
-            if (
-                company_id != existing_item["company_id"]
-                and "recipient_ids" not in reminder_configuration
-            ):
-                reminder_configuration["recipient_ids"] = []
             _save_item_reminder_configuration(
                 cursor,
                 item_id,

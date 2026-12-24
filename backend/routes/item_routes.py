@@ -95,7 +95,6 @@ def _parse_reminder_configuration(payload):
         "reminder_rule_codes",
         "reminder_time",
         "notification_channels",
-        "recipient_ids",
     }
     provided = fields & payload.keys()
     if not provided:
@@ -146,32 +145,6 @@ def _parse_reminder_configuration(payload):
             raise ValueError("notification_channels must not contain duplicates.")
         configuration["notification_channels"] = value
 
-    if "recipient_ids" in provided:
-        value = payload["recipient_ids"]
-        if not isinstance(value, list):
-            raise ValueError("recipient_ids must be an array.")
-        parsed_ids = []
-        seen_ids = set()
-        for recipient_id in value:
-            if isinstance(recipient_id, bool):
-                raise ValueError("recipient_ids must contain positive integer IDs.")
-            if isinstance(recipient_id, int):
-                parsed_id = recipient_id
-            elif (
-                isinstance(recipient_id, str)
-                and recipient_id.strip().isascii()
-                and recipient_id.strip().isdecimal()
-            ):
-                parsed_id = int(recipient_id.strip())
-            else:
-                raise ValueError("recipient_ids must contain positive integer IDs.")
-            if not 1 <= parsed_id <= MAX_RECIPIENT_ID:
-                raise ValueError("recipient_ids must contain positive integer IDs.")
-            if parsed_id in seen_ids:
-                raise ValueError("recipient_ids must not contain duplicates.")
-            seen_ids.add(parsed_id)
-            parsed_ids.append(parsed_id)
-        configuration["recipient_ids"] = parsed_ids
     return configuration
 
 

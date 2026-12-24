@@ -40,23 +40,6 @@ CREATE TABLE IF NOT EXISTS item_reminder_rules (
   DEFAULT CHARACTER SET=utf8mb4
   COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS item_reminder_recipients (
-    item_record_id INT NOT NULL,
-    recipient_id BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (item_record_id, recipient_id),
-    KEY idx_item_reminder_recipients_recipient (recipient_id, item_record_id),
-    CONSTRAINT fk_item_reminder_recipients_item
-        FOREIGN KEY (item_record_id)
-        REFERENCES items(id)
-        ON DELETE CASCADE,
-    CONSTRAINT fk_item_reminder_recipients_recipient
-        FOREIGN KEY (recipient_id)
-        REFERENCES recipients(id)
-        ON DELETE RESTRICT
-) ENGINE=InnoDB
-  DEFAULT CHARACTER SET=utf8mb4
-  COLLATE=utf8mb4_0900_ai_ci;
-
 -- Preserve the prior global behavior for existing items. Newly added rules
 -- are intentionally not selected automatically for existing items.
 INSERT IGNORE INTO item_reminder_settings (
@@ -80,11 +63,6 @@ WHERE rules.enabled = 1
         'DAILY',
         'EXPIRY_DAY'
     );
-
-INSERT IGNORE INTO item_reminder_recipients (item_record_id, recipient_id)
-SELECT item_record_id, id
-FROM recipients
-WHERE item_record_id IS NOT NULL;
 
 -- Review this postcondition result before proceeding. It must return all
 -- eight canonical rules with validation_status = 'OK' and no mismatches.
