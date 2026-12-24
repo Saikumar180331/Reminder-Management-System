@@ -4,7 +4,9 @@ import { useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Save, Package } from "lucide-react";
 import { apiFetch } from "../../services/apiClient";
 import { getCalendarSettings } from "../../services/calendarService";
+import { getRecipients } from "../../services/recipientApiService";
 import { getDateTimeInputValue, normalizeDateTimeInput } from "../../utils/dateUtils";
+import { ITEM_REMINDER_RULES, recipientLabel } from "./reminderOptions";
 import "../../styles/items.css";
 
 const categories = [
@@ -63,6 +65,8 @@ function EditItem() {
   const [saving, setSaving] = useState(false);
   const [appTimezone, setAppTimezone] = useState("");
   const [timezoneError, setTimezoneError] = useState("");
+  const [recipients, setRecipients] = useState([]);
+  const [recipientError, setRecipientError] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -74,6 +78,20 @@ function EditItem() {
       .catch(settingsError => {
         if (active) {
           setTimezoneError(settingsError.message || "Unable to load application timezone.");
+        }
+      });
+
+    getRecipients({ status: "active" })
+      .then(loadedRecipients => {
+        if (active) setRecipients(loadedRecipients);
+      })
+      .catch(loadError => {
+        if (active) {
+          setRecipientError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Unable to load recipients."
+          );
         }
       });
 
@@ -116,7 +134,17 @@ function EditItem() {
         setItem({
           ...itemData,
           issue_date: getDateTimeInputValue(itemData.issue_date),
-          expiry_date: getDateTimeInputValue(itemData.expiry_date)
+          expiry_date: getDateTimeInputValue(itemData.expiry_date),
+          reminder_rule_codes: Array.isArray(itemData.reminder_rule_codes)
+            ? itemData.reminder_rule_codes
+            : [],
+          reminder_time: itemData.reminder_time || "",
+          notification_channels: Array.isArray(itemData.notification_channels)
+            ? itemData.notification_channels
+            : [],
+          recipient_ids: Array.isArray(itemData.recipient_ids)
+            ? itemData.recipient_ids.map(String)
+            : []
         });
         setCompanies(companyData);
 
@@ -164,9 +192,20 @@ function EditItem() {
   const handleChange = (e) => {
     setItem(prev => ({
       ...prev,
-      [e.target.name]: e.target.value
+      [e.target.name]: e.target.value,
+      ...(e.target.name === "company_id" ? { recipient_ids: [] } : {})
     }));
 
+    setError("");
+  };
+
+  const toggleSelection = (field, value) => {
+    setItem(previous => ({
+      ...previous,
+      [field]: previous[field].includes(value)
+        ? previous[field].filter(selected => selected !== value)
+        : [...previous[field], value]
+    }));
     setError("");
   };
 
@@ -198,6 +237,19 @@ function EditItem() {
       return;
     }
 
+    if (item.reminder_rule_codes.length === 0) {
+      setError("Select at least one reminder rule.");
+      return;
+    }
+
+    if (
+      item.notification_channels.length > 0 &&
+      item.recipient_ids.length === 0
+    ) {
+      setError("Select at least one recipient for the chosen notification channels.");
+      return;
+    }
+
     if (item.employee_id && employees.length > 0 && !employees.some(
       emp => String(emp.id) === String(item.employee_id)
     )) {
@@ -218,7 +270,11 @@ function EditItem() {
           company_id: Number(item.company_id),
           employee_id: item.employee_id ? Number(item.employee_id) : null,
           issue_date: issueDateTime,
-          expiry_date: expiryDateTime
+          expiry_date: expiryDateTime,
+          reminder_rule_codes: item.reminder_rule_codes,
+          reminder_time: item.reminder_time || null,
+          notification_channels: item.notification_channels,
+          recipient_ids: item.recipient_ids
         })
       });
       await readApiJson(response, "Updating item");
@@ -390,6 +446,81 @@ function EditItem() {
             </p>
 
           </div>
+
+          <section className="item-reminder-config" aria-labelledby="item-reminder-heading">
+            <div className="item-reminder-heading">
+              <h3 id="item-reminder-heading">Reminder Configuration</h3>
+              <p>Choose rules, an optional time override, channels, and company recipients.</p>
+            </div>
+            <fieldset className="item-reminder-fieldset">
+              <legend>Reminder rules</legend>
+              <div className="item-reminder-options">
+                {ITEM_REMINDER_RULES.map(rule => (
+                  <label key={rule.code} className="item-reminder-option">
+                    <input
+                      type="checkbox"
+                      checked={item.reminder_rule_codes.includes(rule.code)}
+                      onChange={() => toggleSelection("reminder_rule_codes", rule.code)}
+                    />
+                    <span>{rule.label}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <div className="item-reminder-config-grid">
+              <label className="item-input-group">
+                <span>Reminder Time (optional)</span>
+                <input
+                  type="time"
+                  name="reminder_time"
+                  value={item.reminder_time}
+                  onChange={handleChange}
+                />
+                <small>Leave blank to use the expiry time. Uses {appTimezone || "the application timezone"}.</small>
+              </label>
+              <fieldset className="item-reminder-fieldset">
+                <legend>Notification channels</legend>
+                <div className="item-reminder-options">
+                  {["email", "slack"].map(channel => (
+                    <label key={channel} className="item-reminder-option">
+                      <input
+                        type="checkbox"
+                        checked={item.notification_channels.includes(channel)}
+                        onChange={() => toggleSelection("notification_channels", channel)}
+                      />
+                      <span>{channel === "email" ? "Email" : "Slack"}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            </div>
+            <fieldset className="item-reminder-fieldset">
+              <legend>Recipients</legend>
+              {recipientError ? (
+                <small className="item-field-error">{recipientError}</small>
+              ) : (
+                <div className="item-reminder-options item-recipient-options">
+                  {recipients
+                    .filter(recipient => recipient.companyId === String(item.company_id))
+                    .map(recipient => (
+                      <label key={recipient.id} className="item-reminder-option">
+                        <input
+                          type="checkbox"
+                          checked={item.recipient_ids.includes(String(recipient.id))}
+                          onChange={() => toggleSelection("recipient_ids", String(recipient.id))}
+                        />
+                        <span>{recipientLabel(recipient)}</span>
+                      </label>
+                    ))}
+                  {item.company_id && !recipients.some(
+                    recipient => recipient.companyId === String(item.company_id)
+                  ) && (
+                    <small>No recipients are configured for this company yet. Add recipients from the Recipients page.</small>
+                  )}
+                </div>
+              )}
+            </fieldset>
+          </section>
 
           <div className="item-form-actions">
 

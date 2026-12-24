@@ -27,6 +27,18 @@ class DuplicateItemIdError(Exception):
     pass
 
 
+SUPPORTED_REMINDER_RULE_CODES = (
+    "6_MONTHS",
+    "5_MONTHS",
+    "4_MONTHS",
+    "3_MONTHS",
+    "2_MONTHS",
+    "1_MONTH",
+    "DAILY",
+    "EXPIRY_DAY",
+)
+
+
 def _get_connection():
     connection = get_db_connection()
 
@@ -41,8 +53,72 @@ def _serialize_item(row):
         return None
 
     return {
-        key: value.isoformat() if isinstance(value, (date, datetime)) else value
+        key: value.isoformat()
+        if isinstance(value, (date, datetime, datetime_time))
+        else value
         for key, value in row.items()
+    }
+
+
+def _time_as_iso(value):
+    if isinstance(value, datetime_time):
+        return value.isoformat()
+    if isinstance(value, timedelta):
+        seconds = int(value.total_seconds()) % (24 * 60 * 60)
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return datetime_time(hours, minutes, seconds).isoformat()
+    return value
+
+
+def _fetch_item_reminder_configuration(cursor, item_record_id):
+    cursor.execute(
+        """
+        SELECT reminder_time, email_enabled, slack_enabled
+        FROM item_reminder_settings
+        WHERE item_record_id = %s
+        """,
+        (item_record_id,),
+    )
+    settings = cursor.fetchone() or {}
+    cursor.execute(
+        """
+        SELECT rules.rule_code
+        FROM item_reminder_rules AS selected
+        JOIN reminder_rules AS rules
+            ON rules.id = selected.reminder_rule_id
+        WHERE selected.item_record_id = %s
+        ORDER BY rules.interval_unit, rules.interval_value DESC
+        """,
+        (item_record_id,),
+    )
+    rule_codes = [
+        row["rule_code"]
+        for row in (cursor.fetchall() or [])
+    ]
+    cursor.execute(
+        """
+        SELECT recipient_id
+        FROM item_reminder_recipients
+        WHERE item_record_id = %s
+        ORDER BY recipient_id
+        """,
+        (item_record_id,),
+    )
+    recipient_ids = [
+        str(row["recipient_id"])
+        for row in (cursor.fetchall() or [])
+    ]
+    reminder_time = _time_as_iso(settings.get("reminder_time"))
+    return {
+        "reminder_rule_codes": rule_codes,
+        "reminder_time": reminder_time,
+        "notification_channels": [
+            channel
+            for channel in ("email", "slack")
+            if settings.get(f"{channel}_enabled", False) in (True, 1, "1")
+        ],
+        "recipient_ids": recipient_ids,
     }
 
 
@@ -74,7 +150,141 @@ def _fetch_item(cursor, item_id):
         (item_id,),
     )
 
-    return _serialize_item(cursor.fetchone())
+    item = _serialize_item(cursor.fetchone())
+    if item is not None:
+        item.update(_fetch_item_reminder_configuration(cursor, item_id))
+    return item
+
+
+def _save_item_reminder_configuration(
+    cursor,
+    item_record_id,
+    company_id,
+    configuration,
+    existing=None,
+):
+    is_new = existing is None
+    existing = existing or {}
+    reminder_time = configuration.get(
+        "reminder_time",
+        existing.get("reminder_time"),
+    )
+    reminder_time = (
+        datetime_time.fromisoformat(reminder_time)
+        if isinstance(reminder_time, str) and reminder_time
+        else reminder_time
+    )
+    selected_channels = configuration.get(
+        "notification_channels",
+        existing.get("notification_channels", []),
+    )
+    channel_set = set(selected_channels)
+    if channel_set - {"email", "slack"}:
+        raise ValueError("Only Email and Slack notification channels are supported.")
+    rule_codes = configuration.get(
+        "reminder_rule_codes",
+        existing.get("reminder_rule_codes", []),
+    )
+    if set(rule_codes) - set(SUPPORTED_REMINDER_RULE_CODES):
+        raise ValueError("One or more reminder rules are unsupported.")
+
+    cursor.execute(
+        """
+        INSERT INTO item_reminder_settings (
+            item_record_id,
+            reminder_time,
+            email_enabled,
+            slack_enabled
+        )
+        VALUES (%s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE
+            reminder_time = VALUES(reminder_time),
+            email_enabled = VALUES(email_enabled),
+            slack_enabled = VALUES(slack_enabled)
+        """,
+        (
+            item_record_id,
+            reminder_time,
+            int("email" in channel_set),
+            int("slack" in channel_set),
+        ),
+    )
+
+    if "reminder_rule_codes" in configuration or is_new:
+        cursor.execute(
+            "DELETE FROM item_reminder_rules WHERE item_record_id = %s",
+            (item_record_id,),
+        )
+        if rule_codes:
+            placeholders = ", ".join(["%s"] * len(rule_codes))
+            cursor.execute(
+                f"""
+                SELECT id, rule_code
+                FROM reminder_rules
+                WHERE rule_code IN ({placeholders})
+                """,
+                tuple(rule_codes),
+            )
+            rules_by_code = {
+                row["rule_code"]: row["id"]
+                for row in (cursor.fetchall() or [])
+            }
+            if set(rules_by_code) != set(rule_codes):
+                raise ValueError("One or more reminder rules are unavailable.")
+            for rule_code in rule_codes:
+                cursor.execute(
+                    """
+                    INSERT INTO item_reminder_rules (
+                        item_record_id,
+                        reminder_rule_id
+                    )
+                    VALUES (%s, %s)
+                    """,
+                    (item_record_id, rules_by_code[rule_code]),
+                )
+
+    if "recipient_ids" in configuration or is_new:
+        recipient_ids = configuration.get(
+            "recipient_ids",
+            existing.get("recipient_ids", []),
+        )
+        cursor.execute(
+            "DELETE FROM item_reminder_recipients WHERE item_record_id = %s",
+            (item_record_id,),
+        )
+        if recipient_ids:
+            placeholders = ", ".join(["%s"] * len(recipient_ids))
+            cursor.execute(
+                f"""
+                SELECT id, company_id, status
+                FROM recipients
+                WHERE id IN ({placeholders})
+                """,
+                tuple(recipient_ids),
+            )
+            valid_recipients = {
+                str(row["id"])
+                for row in (cursor.fetchall() or [])
+                if (
+                    row["company_id"] == company_id
+                    and row["status"] == "active"
+                )
+            }
+            if valid_recipients != {str(value) for value in recipient_ids}:
+                raise ValueError(
+                    "Selected recipients must be active and belong to the item's company."
+                )
+            for recipient_id in recipient_ids:
+                cursor.execute(
+                    """
+                    INSERT INTO item_reminder_recipients (
+                        item_record_id,
+                        recipient_id
+                    )
+                    VALUES (%s, %s)
+                    """,
+                    (item_record_id, recipient_id),
+                )
 
 
 def _require_employee(cursor, employee_id):
@@ -291,6 +501,7 @@ def add_item(
     expiry_date,
     item_code=None,
     admin_id=None,
+    reminder_configuration=None,
 ):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
@@ -338,6 +549,12 @@ def add_item(
                     ),
                 )
                 created_id = cursor.lastrowid
+                _save_item_reminder_configuration(
+                    cursor,
+                    created_id,
+                    company_id,
+                    reminder_configuration or {},
+                )
                 created_item = _fetch_item(cursor, created_id)
                 record_activity(
                     cursor,
@@ -398,6 +615,7 @@ def update_item(
     issue_date,
     expiry_date,
     admin_id=None,
+    reminder_configuration=None,
 ):
     connection = _get_connection()
     cursor = connection.cursor(dictionary=True)
@@ -431,9 +649,21 @@ def update_item(
 
         _require_company(cursor, company_id)
         _require_employee(cursor, employee_id)
+        if reminder_configuration is not None:
+            reminder_configuration = dict(reminder_configuration)
+            if (
+                company_id != existing_item["company_id"]
+                and "recipient_ids" not in reminder_configuration
+            ):
+                reminder_configuration["recipient_ids"] = []
+            _save_item_reminder_configuration(
+                cursor,
+                item_id,
+                company_id,
+                reminder_configuration,
+                existing=existing_item,
+            )
         renewal_cycle_id = existing_item["renewal_cycle_id"]
-        if expiry_schedule_changed:
-            renewal_cycle_id = str(uuid.uuid4())
 
         cursor.execute(
             """

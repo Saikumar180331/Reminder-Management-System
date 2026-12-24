@@ -3,17 +3,6 @@ import { useState } from "react";
 function ReminderSettings({ value, onSave, isSaving }) {
   const [form, setForm] = useState(value);
 
-  const toggleRule = ruleCode => {
-    setForm(previous => {
-      const rules = previous.rules.map(rule => (
-        rule.ruleCode === ruleCode
-          ? { ...rule, enabled: !rule.enabled }
-          : rule
-      ));
-      return { ...previous, rules };
-    });
-  };
-
   return (
     <form
       className="settings-form"
@@ -35,37 +24,9 @@ function ReminderSettings({ value, onSave, isSaving }) {
         />
       </label>
 
-      <fieldset className="reminder-intervals" disabled={!form.enabled}>
-        <legend>Reminder rules</legend>
-        <div className="reminder-interval-options">
-          {form.rules.map(rule => (
-            <label
-              className="reminder-interval-option"
-              htmlFor={`reminder-rule-${rule.ruleCode}`}
-              key={rule.ruleCode}
-            >
-              <input
-                checked={Boolean(rule.enabled)}
-                id={`reminder-rule-${rule.ruleCode}`}
-                onChange={() => toggleRule(rule.ruleCode)}
-                type="checkbox"
-              />
-              <span>
-                <strong>{rule.name}</strong>
-                <small>
-                  {rule.ruleCode === "DAILY"
-                    ? "Every day after the 1-month reminder until expiry"
-                    : rule.intervalValue === 0
-                      ? "On expiry date"
-                      : `${rule.intervalValue} ${rule.intervalUnit === "months"
-                        ? (rule.intervalValue === 1 ? "month" : "months")
-                        : (rule.intervalValue === 1 ? "day" : "days")} before`}
-                </small>
-              </span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      <p className="settings-help">
+        Reminder rules are selected independently for each item when it is added or edited.
+      </p>
 
       <label className="settings-toggle-row" htmlFor="includeExpired">
         <span className="settings-toggle-copy">

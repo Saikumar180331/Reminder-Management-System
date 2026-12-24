@@ -8,9 +8,6 @@ from models.settings_model import (
     SettingsConstraintError,
     SettingsDatabaseUnavailableError,
     SettingsRecordNotFoundError,
-    SettingsRuleNotFoundError,
-    create_reminder_rule,
-    delete_reminder_rule,
     get_admin_preferences,
     get_general_settings,
     get_notification_settings,
@@ -21,7 +18,6 @@ from models.settings_model import (
     update_admin_preferences,
     update_general_settings,
     update_notification_settings,
-    update_reminder_rule,
     update_notification_template,
     update_reminder_settings,
     update_scheduler_settings,
@@ -48,7 +44,6 @@ REMINDER_FIELDS = {
     "reminders_enabled",
     "include_expired",
     "default_reminder_days",
-    "rules",
 }
 PREFERENCE_FIELDS = {"display_name", "theme", "compact_mode"}
 SCHEDULER_FIELDS = {"enabled", "execution_time", "stop_all_messages"}
@@ -64,9 +59,6 @@ TIMEZONES = {
     "Asia/Kolkata",
     "Asia/Tokyo",
 }
-RULE_CODE = re.compile(r"^[A-Z0-9_]{1,50}$")
-
-
 def _payload(allowed_fields):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -123,49 +115,6 @@ def _validate_general(data):
     return values
 
 
-def _validate_rule_fields(data, *, creating=False):
-    allowed = {"name", "interval_unit", "interval_value", "enabled"}
-    unknown = set(data) - allowed
-    if unknown:
-        raise ValueError(
-            "Unsupported field(s): " + ", ".join(sorted(unknown)) + "."
-        )
-    if set(data) != allowed:
-        raise ValueError(
-            "name, interval_unit, interval_value, and enabled are required."
-        )
-    if not data:
-        raise ValueError("At least one supported field is required.")
-
-    values = {}
-    if "name" in data:
-        values["name"] = _string(data, "name", 100)
-    if "interval_unit" in data:
-        values["interval_unit"] = _string(
-            data,
-            "interval_unit",
-            10,
-            allowed={"months", "days"},
-        )
-    if "interval_value" in data:
-        value = data["interval_value"]
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 <= value <= 65535
-        ):
-            raise ValueError("interval_value must be an integer from 0 to 65535.")
-        values["interval_value"] = value
-    if "enabled" in data:
-        values["enabled"] = _boolean(data, "enabled")
-
-    unit = values.get("interval_unit")
-    interval = values.get("interval_value")
-    if unit == "months" and interval == 0:
-        raise ValueError("Month-based reminder rules must be at least one month.")
-    return values
-
-
 def _validate_booleans(data, fields):
     return {
         field: _boolean(data, field)
@@ -189,33 +138,6 @@ def _validate_reminder_days(value):
     return parsed
 
 
-def _validate_rules(value):
-    supported_codes = {
-        "3_MONTHS",
-        "2_MONTHS",
-        "1_MONTH",
-        "DAILY",
-        "EXPIRY_DAY",
-    }
-    if not isinstance(value, list):
-        raise ValueError("rules must be an array of reminder rules.")
-    parsed = []
-    codes = set()
-    for rule in value:
-        if not isinstance(rule, dict) or set(rule) != {"rule_code", "enabled"}:
-            raise ValueError("Each rule must contain rule_code and enabled.")
-        code = rule["rule_code"]
-        if not isinstance(code, str) or not RULE_CODE.fullmatch(code):
-            raise ValueError("rule_code has an invalid format.")
-        if code not in supported_codes:
-            raise ValueError("Only the five supported reminder rules are allowed.")
-        if code in codes:
-            raise ValueError("Reminder rule codes must not be duplicated.")
-        codes.add(code)
-        parsed.append({"rule_code": code, "enabled": _boolean(rule, "enabled")})
-    return parsed
-
-
 def _validate_reminders(data):
     values = _validate_booleans(
         data,
@@ -225,8 +147,6 @@ def _validate_reminders(data):
         values["default_reminder_days"] = _validate_reminder_days(
             data["default_reminder_days"]
         )
-    if "rules" in data:
-        values["rules"] = _validate_rules(data["rules"])
     return values
 
 
@@ -353,11 +273,6 @@ def _update_response(operation, validator, updater):
             "success": False,
             "message": "Settings data was not found.",
         }), 404
-    except SettingsRuleNotFoundError:
-        return jsonify({
-            "success": False,
-            "message": "One or more reminder rules no longer exist.",
-        }), 404
     except (SettingsConstraintError, mysql.connector.IntegrityError) as error:
         return jsonify({
             "success": False,
@@ -425,109 +340,6 @@ def save_reminder_settings():
         _validate_reminders,
         update_reminder_settings,
     )
-
-
-@settings_bp.post("/reminder-rules")
-@admin_required
-def create_settings_reminder_rule():
-    try:
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            raise ValueError("A JSON object is required.")
-        fields = _validate_rule_fields(data, creating=True)
-        rule = create_reminder_rule(session["admin_id"], fields)
-        return jsonify({
-            "success": True,
-            "message": "Reminder rule created.",
-            "rule": rule,
-        }), 201
-    except ValueError as error:
-        return jsonify({"success": False, "message": str(error)}), 400
-    except SettingsDatabaseUnavailableError:
-        return jsonify({
-            "success": False,
-            "message": "Reminder rules are temporarily unavailable.",
-        }), 503
-    except SettingsConstraintError:
-        return jsonify({
-            "success": False,
-            "message": "A reminder rule with this name or interval already exists.",
-        }), 409
-    except Exception as error:
-        return _database_error("create reminder rule", error)
-
-
-@settings_bp.put("/reminder-rules/<rule_code>")
-@admin_required
-def save_settings_reminder_rule(rule_code):
-    if not RULE_CODE.fullmatch(rule_code):
-        return jsonify({
-            "success": False,
-            "message": "rule_code has an invalid format.",
-        }), 400
-    try:
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            raise ValueError("A JSON object is required.")
-        fields = _validate_rule_fields(data)
-        rule = update_reminder_rule(session["admin_id"], rule_code, fields)
-        return jsonify({
-            "success": True,
-            "message": "Reminder rule saved.",
-            "rule": rule,
-        }), 200
-    except ValueError as error:
-        return jsonify({"success": False, "message": str(error)}), 400
-    except SettingsDatabaseUnavailableError:
-        return jsonify({
-            "success": False,
-            "message": "Reminder rules are temporarily unavailable.",
-        }), 503
-    except SettingsRuleNotFoundError:
-        return jsonify({
-            "success": False,
-            "message": "Reminder rule was not found.",
-        }), 404
-    except SettingsConstraintError:
-        return jsonify({
-            "success": False,
-            "message": "A reminder rule with this name or interval already exists.",
-        }), 409
-    except Exception as error:
-        return _database_error("update reminder rule", error)
-
-
-@settings_bp.delete("/reminder-rules/<rule_code>")
-@admin_required
-def remove_settings_reminder_rule(rule_code):
-    if not RULE_CODE.fullmatch(rule_code):
-        return jsonify({
-            "success": False,
-            "message": "rule_code has an invalid format.",
-        }), 400
-    try:
-        delete_reminder_rule(session["admin_id"], rule_code)
-        return jsonify({
-            "success": True,
-            "message": "Reminder rule deleted.",
-        }), 200
-    except SettingsDatabaseUnavailableError:
-        return jsonify({
-            "success": False,
-            "message": "Reminder rules are temporarily unavailable.",
-        }), 503
-    except SettingsRuleNotFoundError:
-        return jsonify({
-            "success": False,
-            "message": "Reminder rule was not found.",
-        }), 404
-    except SettingsConstraintError:
-        return jsonify({
-            "success": False,
-            "message": "This reminder rule is referenced by reminder history and cannot be deleted.",
-        }), 409
-    except Exception as error:
-        return _database_error("delete reminder rule", error)
 
 
 @settings_bp.get("/admin-preferences")

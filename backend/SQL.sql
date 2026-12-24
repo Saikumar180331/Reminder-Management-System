@@ -143,6 +143,9 @@ CREATE TABLE IF NOT EXISTS reminder_rules (
  INSERT IGNORE INTO reminder_rules
     (rule_code, name, interval_unit, interval_value, enabled)
 VALUES
+    ('6_MONTHS', '6 Months Before', 'months', 6, 1),
+    ('5_MONTHS', '5 Months Before', 'months', 5, 1),
+    ('4_MONTHS', '4 Months Before', 'months', 4, 1),
     ('3_MONTHS', '3 Months Before', 'months', 3, 1),
     ('2_MONTHS', '2 Months Before', 'months', 2, 1),
     ('1_MONTH', '1 Month Before', 'months', 1, 1),
@@ -194,6 +197,54 @@ CREATE TABLE IF NOT EXISTS recipients (
 DESCRIBE recipients;
 
 SELECT * from recipients;
+
+CREATE TABLE IF NOT EXISTS item_reminder_settings (
+    item_record_id INT NOT NULL,
+    reminder_time TIME NULL,
+    email_enabled TINYINT(1) NOT NULL DEFAULT 0,
+    slack_enabled TINYINT(1) NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_record_id),
+    CONSTRAINT fk_item_reminder_settings_item
+        FOREIGN KEY (item_record_id)
+        REFERENCES items(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB
+  DEFAULT CHARACTER SET=utf8mb4
+  COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS item_reminder_rules (
+    item_record_id INT NOT NULL,
+    reminder_rule_id INT UNSIGNED NOT NULL,
+    PRIMARY KEY (item_record_id, reminder_rule_id),
+    KEY idx_item_reminder_rules_rule (reminder_rule_id, item_record_id),
+    CONSTRAINT fk_item_reminder_rules_item
+        FOREIGN KEY (item_record_id)
+        REFERENCES items(id)
+        ON DELETE CASCADE,
+    CONSTRAINT fk_item_reminder_rules_rule
+        FOREIGN KEY (reminder_rule_id)
+        REFERENCES reminder_rules(id)
+        ON DELETE RESTRICT
+) ENGINE=InnoDB
+  DEFAULT CHARACTER SET=utf8mb4
+  COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS item_reminder_recipients (
+    item_record_id INT NOT NULL,
+    recipient_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (item_record_id, recipient_id),
+    KEY idx_item_reminder_recipients_recipient (recipient_id, item_record_id),
+    CONSTRAINT fk_item_reminder_recipients_item
+        FOREIGN KEY (item_record_id)
+        REFERENCES items(id)
+        ON DELETE CASCADE,
+    CONSTRAINT fk_item_reminder_recipients_recipient
+        FOREIGN KEY (recipient_id)
+        REFERENCES recipients(id)
+        ON DELETE RESTRICT
+) ENGINE=InnoDB
+  DEFAULT CHARACTER SET=utf8mb4
+  COLLATE=utf8mb4_0900_ai_ci;
 
 
 
@@ -576,7 +627,8 @@ CREATE TABLE IF NOT EXISTS reminder_log_attempts (
         'pending',
         'sent',
         'delivered',
-        'failed'
+        'failed',
+        'skipped'
     ) NOT NULL,
     error_message TEXT NULL,
     provider_message_id VARCHAR(255) NULL,

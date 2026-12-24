@@ -75,6 +75,7 @@ class EditItemApiTests(unittest.TestCase):
                 row["expiry_date"] = date(2026, 12, 1)
                 cursor = Mock()
                 cursor.fetchone.return_value = row
+                cursor.fetchall.return_value = []
                 connection = Mock()
                 connection.cursor.return_value = cursor
 
@@ -85,7 +86,11 @@ class EditItemApiTests(unittest.TestCase):
                 ):
                     result = item_model.get_item_by_id(12)
 
-                query = cursor.execute.call_args.args[0]
+                query = next(
+                    call.args[0]
+                    for call in cursor.execute.call_args_list
+                    if "LEFT JOIN companies AS c" in call.args[0]
+                )
                 self.assertIn("LEFT JOIN companies AS c", query)
                 self.assertIn("LEFT JOIN employees AS e", query)
                 self.assertIn("i.company_id", query)

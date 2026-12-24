@@ -54,6 +54,17 @@ class SettingsRouteTests(unittest.TestCase):
             response = self.client.get(path)
             self.assertEqual(response.status_code, 401, path)
 
+    def test_global_reminder_rule_mutation_routes_are_not_registered(self):
+        registered_paths = {
+            rule.rule for rule in self.application.url_map.iter_rules()
+        }
+
+        self.assertNotIn("/api/settings/reminder-rules", registered_paths)
+        self.assertNotIn(
+            "/api/settings/reminder-rules/<rule_code>",
+            registered_paths,
+        )
+
     def test_all_settings_writes_require_admin_and_csrf(self):
         paths = (
             ("/api/settings/general", {"organization_name": "Example"}),
@@ -163,16 +174,12 @@ class SettingsRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         invalid_update.assert_not_called()
 
-    def test_reminder_rules_and_default_days_round_trip(self):
+    def test_reminder_settings_and_default_days_round_trip(self):
         self.authenticate()
-        rules = [
-            {"rule_code": "3_MONTHS", "enabled": True},
-            {"rule_code": "EXPIRY_DAY", "enabled": False},
-        ]
         with patch.object(
             settings_routes,
             "update_reminder_settings",
-            return_value={"rules": rules, "default_reminder_days": [180]},
+            return_value={"default_reminder_days": [180]},
         ) as update:
             response = self.client.put(
                 "/api/settings/reminders",
@@ -180,7 +187,6 @@ class SettingsRouteTests(unittest.TestCase):
                     "reminders_enabled": True,
                     "include_expired": False,
                     "default_reminder_days": [180],
-                    "rules": rules,
                 },
                 headers={"X-CSRFToken": self.csrf_token()},
             )
@@ -191,21 +197,15 @@ class SettingsRouteTests(unittest.TestCase):
                 "reminders_enabled": True,
                 "include_expired": False,
                 "default_reminder_days": [180],
-                "rules": rules,
             },
         )
 
-    def test_reminder_rules_reject_duplicates_and_boolean_days(self):
+    def test_reminder_settings_reject_invalid_values_and_global_rule_toggles(self):
         self.authenticate()
         invalid_payloads = (
             {"default_reminder_days": [14, 14]},
             {"default_reminder_days": [True]},
-            {
-                "rules": [
-                    {"rule_code": "3_MONTHS", "enabled": True},
-                    {"rule_code": "3_MONTHS", "enabled": False},
-                ]
-            },
+            {"rules": [{"rule_code": "DAILY", "enabled": False}]},
         )
         with patch.object(settings_routes, "update_reminder_settings") as update:
             for payload in invalid_payloads:

@@ -15,15 +15,14 @@ class SettingsRecordNotFoundError(Exception):
     pass
 
 
-class SettingsRuleNotFoundError(Exception):
-    pass
-
-
 class SettingsConstraintError(Exception):
     pass
 
 
 SUPPORTED_REMINDER_RULES = {
+    "6_MONTHS": ("6 Months Before", "months", 6),
+    "5_MONTHS": ("5 Months Before", "months", 5),
+    "4_MONTHS": ("4 Months Before", "months", 4),
     "3_MONTHS": ("3 Months Before", "months", 3),
     "2_MONTHS": ("2 Months Before", "months", 2),
     "1_MONTH": ("1 Month Before", "months", 1),
@@ -255,9 +254,12 @@ def _fetch_reminder_settings(cursor):
 
     cursor.execute(
         """
-        SELECT rule_code, name, interval_unit, interval_value, enabled
+        SELECT rule_code, name, interval_unit, interval_value
         FROM reminder_rules
-        WHERE rule_code IN ('3_MONTHS', '2_MONTHS', '1_MONTH', 'DAILY', 'EXPIRY_DAY')
+        WHERE rule_code IN (
+            '6_MONTHS', '5_MONTHS', '4_MONTHS', '3_MONTHS',
+            '2_MONTHS', '1_MONTH', 'DAILY', 'EXPIRY_DAY'
+        )
         ORDER BY
             CASE interval_unit WHEN 'months' THEN 0 ELSE 1 END,
             interval_value DESC
@@ -270,9 +272,27 @@ def _fetch_reminder_settings(cursor):
     settings["default_reminder_days"] = _decode_json_array(
         app_row["default_reminder_days"]
     )
+    rules = cursor.fetchall() or []
+    rules_by_code = {rule["rule_code"]: rule for rule in rules}
+    if set(rules_by_code) != set(SUPPORTED_REMINDER_RULES):
+        missing = sorted(set(SUPPORTED_REMINDER_RULES) - set(rules_by_code))
+        raise RuntimeError(
+            "Canonical reminder rules are missing from reminder_rules: "
+            + ", ".join(missing)
+        )
+    for rule_code, expected in SUPPORTED_REMINDER_RULES.items():
+        rule = rules_by_code[rule_code]
+        if (
+            rule["name"],
+            rule["interval_unit"],
+            rule["interval_value"],
+        ) != expected:
+            raise RuntimeError(
+                f"Reminder rule {rule_code} does not match its canonical definition."
+            )
     settings["rules"] = [
-        _serialize_row(row, ("enabled",))
-        for row in cursor.fetchall()
+        _serialize_row(rule)
+        for rule in rules
     ]
     return settings
 
@@ -318,26 +338,6 @@ def update_reminder_settings(admin_id, fields):
                 tuple(values),
             )
 
-        if "rules" in fields:
-            cursor.execute("SELECT rule_code FROM reminder_rules")
-            existing_codes = {row["rule_code"] for row in cursor.fetchall()}
-            requested_codes = {
-                rule["rule_code"] for rule in fields["rules"]
-            }
-            missing_codes = requested_codes - existing_codes
-            if missing_codes:
-                raise SettingsRuleNotFoundError
-
-            for rule in fields["rules"]:
-                cursor.execute(
-                    """
-                    UPDATE reminder_rules
-                    SET enabled = %s
-                    WHERE rule_code = %s
-                    """,
-                    (rule["enabled"], rule["rule_code"]),
-                )
-
         result = _fetch_reminder_settings(cursor)
         if result is None:
             raise SettingsRecordNotFoundError
@@ -347,188 +347,11 @@ def update_reminder_settings(admin_id, fields):
             cursor,
             admin_id,
             "Reminder Settings Updated",
-            "Updated reminder settings and rules.",
+            "Updated reminder settings.",
             {"fields": changed_fields},
         )
         connection.commit()
         return result
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        cursor.close()
-        connection.close()
-
-
-def create_reminder_rule(admin_id, fields):
-    raise SettingsConstraintError(
-        "New reminder rules are not allowed. Use the five supported reminder rules."
-    )
-    connection = _get_connection()
-    cursor = connection.cursor(dictionary=True)
-    rule_code = (
-        f"CUSTOM_{fields['interval_unit'].upper()}_{fields['interval_value']}"
-    )
-    try:
-        cursor.execute(
-            "SELECT id FROM reminder_rules WHERE LOWER(name) = LOWER(%s)",
-            (fields["name"],),
-        )
-        if cursor.fetchone() is not None:
-            raise SettingsConstraintError
-        cursor.execute(
-            """
-            INSERT INTO reminder_rules (
-                rule_code, name, interval_unit, interval_value, enabled
-            )
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            (
-                rule_code,
-                fields["name"],
-                fields["interval_unit"],
-                fields["interval_value"],
-                fields["enabled"],
-            ),
-        )
-        _record_activity(
-            cursor,
-            admin_id,
-            "Reminder Rule Created",
-            f"Created the reminder rule {fields['name']}.",
-            {"rule_code": rule_code},
-        )
-        connection.commit()
-        return {
-            "rule_code": rule_code,
-            "name": fields["name"],
-            "interval_unit": fields["interval_unit"],
-            "interval_value": fields["interval_value"],
-            "enabled": fields["enabled"],
-        }
-    except mysql.connector.IntegrityError as error:
-        connection.rollback()
-        if error.errno in {
-            mysql.connector.errorcode.ER_DUP_ENTRY,
-            mysql.connector.errorcode.ER_ROW_IS_REFERENCED_2,
-        }:
-            raise SettingsConstraintError from error
-        raise
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        cursor.close()
-        connection.close()
-
-
-def update_reminder_rule(admin_id, rule_code, fields):
-    if rule_code not in SUPPORTED_REMINDER_RULES:
-        raise SettingsRuleNotFoundError
-    expected = SUPPORTED_REMINDER_RULES[rule_code]
-    if "name" in fields and fields["name"] != expected[0]:
-        raise SettingsConstraintError
-    if "interval_unit" in fields and fields["interval_unit"] != expected[1]:
-        raise SettingsConstraintError
-    if "interval_value" in fields and fields["interval_value"] != expected[2]:
-        raise SettingsConstraintError
-    connection = _get_connection()
-    cursor = connection.cursor(dictionary=True)
-    try:
-        cursor.execute(
-            "SELECT id, name FROM reminder_rules WHERE rule_code = %s",
-            (rule_code,),
-        )
-        existing = cursor.fetchone()
-        if existing is None:
-            raise SettingsRuleNotFoundError
-
-        if "name" in fields:
-            cursor.execute(
-                """
-                SELECT id
-                FROM reminder_rules
-                WHERE LOWER(name) = LOWER(%s) AND rule_code <> %s
-                """,
-                (fields["name"], rule_code),
-            )
-            if cursor.fetchone() is not None:
-                raise SettingsConstraintError
-
-        assignments = ", ".join(f"{field} = %s" for field in fields)
-        values = [fields[field] for field in fields]
-        values.append(rule_code)
-        cursor.execute(
-            f"UPDATE reminder_rules SET {assignments} WHERE rule_code = %s",
-            tuple(values),
-        )
-        cursor.execute(
-            """
-            SELECT rule_code, name, interval_unit, interval_value, enabled
-            FROM reminder_rules
-            WHERE rule_code = %s
-            """,
-            (rule_code,),
-        )
-        row = cursor.fetchone()
-        _record_activity(
-            cursor,
-            admin_id,
-            "Reminder Rule Updated",
-            f"Updated the reminder rule {row['name']}.",
-            {"fields": sorted(fields), "rule_code": rule_code},
-        )
-        connection.commit()
-        return _serialize_row(row, ("enabled",))
-    except mysql.connector.IntegrityError as error:
-        connection.rollback()
-        if error.errno in {
-            mysql.connector.errorcode.ER_DUP_ENTRY,
-            mysql.connector.errorcode.ER_ROW_IS_REFERENCED_2,
-        }:
-            raise SettingsConstraintError from error
-        raise
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        cursor.close()
-        connection.close()
-
-
-def delete_reminder_rule(admin_id, rule_code):
-    if rule_code not in SUPPORTED_REMINDER_RULES:
-        raise SettingsRuleNotFoundError
-    raise SettingsConstraintError(
-        "The five supported reminder rules cannot be deleted."
-    )
-    connection = _get_connection()
-    cursor = connection.cursor(dictionary=True)
-    try:
-        cursor.execute(
-            "SELECT id, name FROM reminder_rules WHERE rule_code = %s",
-            (rule_code,),
-        )
-        existing = cursor.fetchone()
-        if existing is None:
-            raise SettingsRuleNotFoundError
-        cursor.execute(
-            "DELETE FROM reminder_rules WHERE rule_code = %s",
-            (rule_code,),
-        )
-        _record_activity(
-            cursor,
-            admin_id,
-            "Reminder Rule Deleted",
-            f"Deleted the reminder rule {existing['name']}.",
-            {"rule_code": rule_code},
-        )
-        connection.commit()
-    except mysql.connector.IntegrityError as error:
-        connection.rollback()
-        if error.errno == mysql.connector.errorcode.ER_ROW_IS_REFERENCED_2:
-            raise SettingsConstraintError from error
-        raise
     except Exception:
         connection.rollback()
         raise

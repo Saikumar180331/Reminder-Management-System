@@ -10,6 +10,7 @@ from test_scheduler_slack_delivery import (
     FakeConnection,
     FakeCursor,
     QuerySequenceCursor,
+    canonical_reminder_rules,
     due_reminders,
 )
 import models.scheduler_model as scheduler_model
@@ -90,7 +91,7 @@ class UpcomingEmailPreviewCursor:
             "company_id": 3,
             "company_name": "Example Company",
             "employee_id": None,
-            "expiry_date": scheduler_model._add_months(now, 5),
+            "expiry_date": scheduler_model._add_months(now, 7),
             "employee_name": None,
             "employee_email": None,
             "recipient_id": None,
@@ -105,22 +106,7 @@ class UpcomingEmailPreviewCursor:
             "app_email_enabled": app_email_enabled,
             "reminders_enabled": 1,
         }
-        self.rules = [
-            {
-                "rule_code": "6_MONTHS",
-                "name": "6 Months Before",
-                "interval_unit": "months",
-                "interval_value": 6,
-                "enabled": 1,
-            },
-            {
-                "rule_code": "14_DAYS",
-                "name": "14 Days Before",
-                "interval_unit": "days",
-                "interval_value": 14,
-                "enabled": 1,
-            },
-        ]
+        self.rules = canonical_reminder_rules()
         self.result = None
 
     def execute(self, query, params=()):
@@ -134,6 +120,32 @@ class UpcomingEmailPreviewCursor:
             self.result = self.rules
         elif "from items as i" in sql:
             self.result = [self.item.copy()]
+        elif "from item_reminder_settings" in sql:
+            self.result = [{
+                "item_record_id": 11,
+                "reminder_time": None,
+                "email_enabled": 1,
+                "slack_enabled": 0,
+            }]
+        elif "from item_reminder_rules as selected" in sql:
+            self.result = [{
+                "item_record_id": 11,
+                "reminder_rule_id": 3,
+            }]
+        elif "from item_reminder_recipients as selected" in sql:
+            self.result = [{
+                "email_recipient_id": 19,
+                "company_id": 3,
+                "item_record_id": 11,
+                "email_recipient_status": "active",
+                "email_recipient_enabled": 1,
+                "email_recipient_employee_id": None,
+            }]
+        elif "from item_reminder_recipients" in sql:
+            self.result = [{
+                "item_record_id": 11,
+                "recipient_id": 19,
+            }]
         elif "from recipients" in sql and "where (company_id = %s" in sql:
             self.result = [{
                 "email_recipient_id": 19,
@@ -180,6 +192,13 @@ class UpcomingEmailPreviewConnection:
 
 class EmailSchedulerDeliveryTests(unittest.TestCase):
     def setUp(self):
+        configuration_patch = patch.object(
+            scheduler_model,
+            "_get_item_configuration_delivery_error",
+            return_value=None,
+        )
+        configuration_patch.start()
+        self.addCleanup(configuration_patch.stop)
         catch_up_env = patch.dict(
             os.environ,
             {
@@ -224,7 +243,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "body": "Dear Team,\n{{company_name}}: {{item_name}} {{expiry_date}}",
         }
 
-    def test_terminal_daily_skip_does_not_repeat_per_occurrence_database_check(self):
+    def test_terminal_daily_skip_is_separate_from_successful_history(self):
         item = dict(self.items[0])
         item["expiry_date"] = datetime(2026, 12, 4, 9, 0, 1)
         daily_rule = {
@@ -272,7 +291,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 ),
             )
 
-        record_status.assert_not_called()
+        record_status.assert_called()
         self.assertEqual(result["successfulNotifications"], 1)
         send.assert_called_once()
 
@@ -285,7 +304,11 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         )
         status_query = cursor.queries[-1]
         self.assertIn(
-            "current_item.renewal_cycle_id <=> rl.renewal_cycle_id",
+            "rl.scheduled_date",
+            status_query,
+        )
+        self.assertIn(
+            "rl.sent_at",
             status_query,
         )
 
@@ -886,7 +909,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
-            "rule_enabled": 1,
             "current_email_addresses": email_addresses,
             "recipient_status": "active",
             "recipient_email_enabled": 1,
@@ -927,8 +949,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "expiry_date": expiry_date,
             "created_at_timestamp": created_at.timestamp(),
         }
+        rules = self.reminder_rules()
         cursor = QuerySequenceCursor([
-            self.reminder_rules(),
             [item],
             [{"channel": "email", "enabled": 1, "subject": "", "body": ""}],
         ])
@@ -968,8 +990,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
                 2026, 1, 1, tzinfo=ZoneInfo("America/New_York")
             ).timestamp(),
         }
+        rules = self.reminder_rules()
         due_cursor = QuerySequenceCursor([
-            self.reminder_rules(),
             [item],
             [{"channel": "email", "enabled": 1, "subject": "", "body": ""}],
         ])
@@ -979,14 +1001,14 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "America/New_York",
             include_email_recipients=False,
         )
-        self.assertIn(
-            "expiry_schedule_changed_timestamp",
-            due_cursor.queries[1],
+        item_query = next(
+            query for query in due_cursor.queries if "from items as i" in query
         )
-        self.assertIn("json_contains_path", due_cursor.queries[1])
+        self.assertIn("expiry_schedule_changed_timestamp", item_query)
+        self.assertIn("json_contains_path", item_query)
         self.assertIn(
             "max(unix_timestamp(schedule_change.created_at))",
-            due_cursor.queries[1],
+            item_query,
         )
 
         retry_cursor = QuerySequenceCursor([[]])
@@ -1501,7 +1523,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
-            "rule_enabled": 1,
             "current_email_addresses": [
                 "recipient@example.com",
                 "accounts@example.com",
@@ -1657,6 +1678,46 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             ["accounts@example.com", "hr@example.com"],
         )
         self.assertEqual(send.call_args.args[0]["company_id"], 3)
+
+    def test_item_configuration_change_skips_reserved_email_delivery(self):
+        reason = "Notification cancelled because the item's rule was removed."
+        with patch.object(
+            scheduler_model,
+            "_get_item_configuration_delivery_error",
+            return_value={
+                "code": "item_configuration_changed",
+                "detail": reason,
+            },
+        ):
+            result, cursor, _connection, send = self.run_email_scheduler()
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(cursor.records_created[0]["error_message"], reason)
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(result["skippedReminders"][0]["reason"], reason)
+        self.assertEqual(cursor.attempt_records[0]["status"], "skipped")
+        send.assert_not_called()
+
+    def test_item_configuration_change_skips_email_retry(self):
+        reason = "Delivery cancelled because the rule is no longer selected."
+        with patch.object(
+            scheduler_model,
+            "_get_item_configuration_delivery_error",
+            return_value={
+                "code": "item_configuration_changed",
+                "detail": reason,
+            },
+        ):
+            result, cursor, _connection, send, existing = self.run_email_retry(
+                ["recipient@example.com"],
+                ["recipient@example.com"],
+            )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertEqual(cursor.attempt_records[-1]["status"], "skipped")
+        self.assertEqual(existing["error_message"], reason)
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
 
     def test_retry_is_cancelled_if_reminder_company_changes(self):
         result, _cursor, _connection, send, existing = self.run_email_retry(
@@ -2326,9 +2387,8 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             now=self.now + timedelta(hours=6),
         )
 
-        self.assertEqual(result["successfulNotifications"], 1)
-        self.assertEqual(cursor.records_created[0]["renewal_cycle_id"], "current-cycle")
-        send.assert_called_once()
+        self.assertEqual(cursor.records_created, [])
+        send.assert_not_called()
 
     def test_concurrent_email_reservation_does_not_send_twice(self):
         cursor = ConcurrentEmailReservationCursor(
@@ -2466,7 +2526,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         scheduler_model._attach_email_recipients(cursor, [item])
 
         self.assertIn(
-            "where (company_id = %s and item_record_id = %s)",
+            "where (recipients.company_id = %s and selected.item_record_id = %s)",
             cursor.query_history[0][0],
         )
         self.assertNotIn("email,", cursor.query_history[0][0])
@@ -2645,7 +2705,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
-            "rule_enabled": 1,
             "current_email_addresses": ["recipient@example.com"],
             "recipient_status": "active",
             "recipient_email_enabled": 1,
@@ -2703,7 +2762,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
-            "rule_enabled": 1,
             "current_email_addresses": ["new-address@example.com"],
             "recipient_status": "active",
             "recipient_email_enabled": 1,
@@ -2796,6 +2854,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "renewal_cycle_id": "cycle-1",
             "channel": "email",
             "status": "skipped",
+            "scheduled_date": date(2026, 11, 25),
             "error_message": reason,
         }
         cursor = EmailFakeCursor(existing=existing)
@@ -2868,7 +2927,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "rule_name": "1 Day Before",
             "interval_unit": "days",
             "interval_value": 1,
-            "rule_enabled": 1,
             "current_email_addresses": ["recipient@example.com"],
             "recipient_status": "active",
             "recipient_email_enabled": 1,
@@ -2974,7 +3032,6 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             "rule_name": "On Expiry Date",
             "interval_unit": "days",
             "interval_value": 0,
-            "rule_enabled": 1,
             "current_email_addresses": ["recipient@example.com"],
             "recipient_status": "active",
             "recipient_email_enabled": 1,
@@ -3019,9 +3076,13 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc),
         )
 
-        self.assertEqual(recovered, 1)
+        self.assertEqual(recovered, {"count": 1, "failed": 1})
         self.assertEqual(cursor.attempt_records[0]["status"], "failed")
         self.assertEqual(cursor.run_records[0]["status"], "failed")
+        self.assertNotIn(
+            "reminder_rule_activation",
+            " ".join(cursor.queries),
+        )
 
     def test_prestartup_pending_email_is_skipped_during_recovery(self):
         pending = {
@@ -3056,7 +3117,7 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
             ),
         )
 
-        self.assertEqual(recovered, 0)
+        self.assertEqual(recovered, {"count": 1, "failed": 0})
         self.assertEqual(cursor.existing["status"], "skipped")
         self.assertEqual(
             cursor.existing["error_message"],
@@ -3296,6 +3357,198 @@ class EmailSchedulerDeliveryTests(unittest.TestCase):
         retry_datetime = datetime.combine(retry_date, retry_time)
         self.assertEqual(retry_datetime.date(), retry_date)
         self.assertEqual(retry_datetime.time(), retry_time)
+
+    def test_historical_success_uses_actual_renewal_boundaries(self):
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "current-cycle",
+        }
+        legacy_row = {
+            "renewal_cycle_id": "legacy-edit-cycle",
+            "sent_at": datetime(2026, 12, 22, 10, 0),
+            "created_at": datetime(2026, 12, 22, 9, 0),
+        }
+        boundaries = [{
+            "previous_cycle_id": "previous-renewal-cycle",
+            "new_cycle_id": "renewal-cycle",
+            "confirmed_at": datetime(2026, 12, 23, 12, 0),
+        }]
+
+        self.assertTrue(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                legacy_row,
+                [],
+            )
+        )
+        self.assertFalse(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                legacy_row,
+                boundaries,
+            )
+        )
+
+        renewed_row = dict(
+            legacy_row,
+            renewal_cycle_id="renewal-cycle",
+            sent_at=datetime(2026, 12, 23, 13, 0),
+        )
+        self.assertTrue(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                renewed_row,
+                boundaries,
+            )
+        )
+
+    def test_missing_timestamp_history_is_classified_conservatively(self):
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "current-cycle",
+        }
+        boundaries = [{
+            "previous_cycle_id": "previous-renewal-cycle",
+            "new_cycle_id": "renewal-cycle",
+            "confirmed_at": datetime(2026, 12, 23, 12, 0),
+        }]
+
+        timestampless_unknown = {
+            "renewal_cycle_id": "unknown-legacy-cycle",
+            "sent_at": None,
+            "delivered_at": None,
+            "created_at": None,
+        }
+        timestampless_previous = {
+            "renewal_cycle_id": "previous-renewal-cycle",
+            "sent_at": None,
+            "delivered_at": None,
+            "created_at": None,
+        }
+        timestampless_latest = {
+            "renewal_cycle_id": "renewal-cycle",
+            "sent_at": None,
+            "delivered_at": None,
+            "created_at": None,
+        }
+
+        self.assertFalse(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                timestampless_unknown,
+                boundaries,
+            )
+        )
+        self.assertFalse(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                timestampless_previous,
+                boundaries,
+            )
+        )
+        self.assertTrue(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                timestampless_latest,
+                boundaries,
+            )
+        )
+
+    def test_multiple_renewal_boundaries_only_apply_current_lifecycle(self):
+        item = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-after-renewal-2",
+        }
+        boundaries = [
+            {
+                "previous_cycle_id": "cycle-before-renewal-1",
+                "new_cycle_id": "cycle-after-renewal-1",
+                "confirmed_at": datetime(2026, 12, 20, 12, 0),
+            },
+            {
+                "previous_cycle_id": "cycle-after-renewal-1",
+                "new_cycle_id": "cycle-after-renewal-2",
+                "confirmed_at": datetime(2026, 12, 23, 12, 0),
+            },
+        ]
+
+        before_latest_renewal = {
+            "renewal_cycle_id": "unknown-between-renewals",
+            "sent_at": datetime(2026, 12, 21, 12, 0),
+            "delivered_at": None,
+            "created_at": None,
+        }
+        after_latest_renewal = {
+            "renewal_cycle_id": "unknown-current-lifecycle",
+            "sent_at": datetime(2026, 12, 24, 12, 0),
+            "delivered_at": None,
+            "created_at": None,
+        }
+
+        self.assertFalse(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                before_latest_renewal,
+                boundaries,
+            )
+        )
+        self.assertTrue(
+            scheduler_model._success_belongs_to_current_lifecycle(
+                item,
+                after_latest_renewal,
+                boundaries,
+            )
+        )
+
+    def test_pending_and_retrying_records_are_not_success_history(self):
+        existing = {
+            "id": 42,
+            "item_record_id": 11,
+            "reminder_rule_id": 3,
+            "renewal_cycle_id": "cycle-1",
+            "channel": "email",
+            "status": "retrying",
+            "scheduled_date": date(2026, 12, 1),
+        }
+        cursor = EmailFakeCursor(existing=existing)
+
+        statuses = scheduler_model._get_existing_email_reminder_statuses(
+            cursor,
+            self.due,
+        )
+
+        self.assertEqual(statuses, {})
+
+    def test_expiry_status_keys_include_scheduled_date_and_renewal_cycle(self):
+        rule = {
+            "id": 9,
+            "rule_code": "EXPIRY_DAY",
+            "interval_unit": "days",
+            "interval_value": 0,
+        }
+        first = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "expiry_date": datetime(2026, 12, 23, 9, 0),
+        }
+        corrected = dict(
+            first,
+            expiry_date=datetime(2026, 12, 26, 15, 0),
+        )
+        same_day_time_correction = dict(
+            first,
+            expiry_date=datetime(2026, 12, 23, 15, 0),
+        )
+
+        first_key = scheduler_model._reminder_status_key(first, rule)
+        corrected_key = scheduler_model._reminder_status_key(corrected, rule)
+        time_correction_key = scheduler_model._reminder_status_key(
+            same_day_time_correction,
+            rule,
+        )
+
+        self.assertNotEqual(first_key, corrected_key)
+        self.assertEqual(first_key, time_correction_key)
 
     def test_daily_status_keys_include_date_and_renewal_cycle(self):
         rule = {

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, time
 
 from flask import Blueprint, current_app, jsonify, request, session
 
@@ -24,6 +24,18 @@ VALID_EXPIRY_STATUSES = {
     "expiring soon": "Expiring Soon",
     "expired": "Expired",
 }
+VALID_REMINDER_RULE_CODES = {
+    "6_MONTHS",
+    "5_MONTHS",
+    "4_MONTHS",
+    "3_MONTHS",
+    "2_MONTHS",
+    "1_MONTH",
+    "DAILY",
+    "EXPIRY_DAY",
+}
+VALID_REMINDER_CHANNELS = {"email", "slack"}
+MAX_RECIPIENT_ID = 18446744073709551615
 
 
 def _parse_date(value, field_name):
@@ -78,6 +90,91 @@ def _parse_company_id(value):
     return company_id
 
 
+def _parse_reminder_configuration(payload):
+    fields = {
+        "reminder_rule_codes",
+        "reminder_time",
+        "notification_channels",
+        "recipient_ids",
+    }
+    provided = fields & payload.keys()
+    if not provided:
+        return None
+
+    configuration = {}
+    if "reminder_rule_codes" in provided:
+        value = payload["reminder_rule_codes"]
+        if not isinstance(value, list) or any(
+            not isinstance(code, str) or code not in VALID_REMINDER_RULE_CODES
+            for code in value
+        ):
+            raise ValueError(
+                "reminder_rule_codes must contain supported reminder rule codes."
+            )
+        if len(value) != len(set(value)):
+            raise ValueError("reminder_rule_codes must not contain duplicates.")
+        configuration["reminder_rule_codes"] = value
+
+    if "reminder_time" in provided:
+        value = payload["reminder_time"]
+        if value in (None, ""):
+            configuration["reminder_time"] = None
+        elif not isinstance(value, str):
+            raise ValueError("reminder_time must be a time in HH:MM format.")
+        else:
+            try:
+                parsed_time = time.fromisoformat(value)
+            except ValueError as error:
+                raise ValueError(
+                    "reminder_time must be a time in HH:MM or HH:MM:SS format."
+                ) from error
+            if parsed_time.tzinfo is not None:
+                raise ValueError("reminder_time cannot include a timezone.")
+            configuration["reminder_time"] = parsed_time.isoformat()
+
+    if "notification_channels" in provided:
+        value = payload["notification_channels"]
+        if not isinstance(value, list) or any(
+            not isinstance(channel, str)
+            or channel not in VALID_REMINDER_CHANNELS
+            for channel in value
+        ):
+            raise ValueError(
+                "notification_channels may contain only email and slack."
+            )
+        if len(value) != len(set(value)):
+            raise ValueError("notification_channels must not contain duplicates.")
+        configuration["notification_channels"] = value
+
+    if "recipient_ids" in provided:
+        value = payload["recipient_ids"]
+        if not isinstance(value, list):
+            raise ValueError("recipient_ids must be an array.")
+        parsed_ids = []
+        seen_ids = set()
+        for recipient_id in value:
+            if isinstance(recipient_id, bool):
+                raise ValueError("recipient_ids must contain positive integer IDs.")
+            if isinstance(recipient_id, int):
+                parsed_id = recipient_id
+            elif (
+                isinstance(recipient_id, str)
+                and recipient_id.strip().isascii()
+                and recipient_id.strip().isdecimal()
+            ):
+                parsed_id = int(recipient_id.strip())
+            else:
+                raise ValueError("recipient_ids must contain positive integer IDs.")
+            if not 1 <= parsed_id <= MAX_RECIPIENT_ID:
+                raise ValueError("recipient_ids must contain positive integer IDs.")
+            if parsed_id in seen_ids:
+                raise ValueError("recipient_ids must not contain duplicates.")
+            seen_ids.add(parsed_id)
+            parsed_ids.append(parsed_id)
+        configuration["recipient_ids"] = parsed_ids
+    return configuration
+
+
 def _validate_item_payload(payload, allow_item_code=False):
     if not isinstance(payload, dict):
         raise ValueError("A JSON object is required.")
@@ -108,6 +205,9 @@ def _validate_item_payload(payload, allow_item_code=False):
         "issue_date": issue_date,
         "expiry_date": expiry_date,
     }
+    reminder_configuration = _parse_reminder_configuration(payload)
+    if reminder_configuration is not None:
+        item_data["reminder_configuration"] = reminder_configuration
 
     if allow_item_code and "item_id" in payload:
         item_code = payload.get("item_id")

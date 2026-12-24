@@ -475,6 +475,16 @@ def create_recipient(company_id, item_record_id, employee_id, fields, admin_id=N
             _raise_integrity_error(error)
 
         recipient_id = cursor.lastrowid
+        cursor.execute(
+            """
+            INSERT IGNORE INTO item_reminder_recipients (
+                item_record_id,
+                recipient_id
+            )
+            VALUES (%s, %s)
+            """,
+            (item_record_id, recipient_id),
+        )
         _replace_recipient_company_emails(
             cursor,
             recipient_id,
@@ -612,7 +622,30 @@ def update_recipient(recipient_id, fields, admin_id=None):
                 )
             except mysql.connector.IntegrityError as error:
                 _raise_integrity_error(error)
-
+        if (
+            "item_record_id" in recipient_fields
+            and recipient_fields["item_record_id"]
+            != existing_recipient["item_record_id"]
+        ):
+            if existing_recipient["item_record_id"] is not None:
+                cursor.execute(
+                    """
+                    DELETE FROM item_reminder_recipients
+                    WHERE item_record_id = %s AND recipient_id = %s
+                    """,
+                    (existing_recipient["item_record_id"], recipient_id),
+                )
+            if recipient_fields["item_record_id"] is not None:
+                cursor.execute(
+                    """
+                    INSERT IGNORE INTO item_reminder_recipients (
+                        item_record_id,
+                        recipient_id
+                    )
+                    VALUES (%s, %s)
+                    """,
+                    (recipient_fields["item_record_id"], recipient_id),
+                )
         if association_changed:
             _replace_recipient_company_emails(
                 cursor,

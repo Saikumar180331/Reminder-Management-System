@@ -98,6 +98,7 @@ class FakeCursor:
             for pending in self.stale_pending:
                 stale.append({
                     "reminder_log_id": pending.get("reminder_log_id", 42),
+                    "reminder_rule_id": pending.get("reminder_rule_id", 3),
                     "scheduler_run_id": pending["scheduler_run_id"],
                     "retry_count": pending.get("retry_count", 0),
                     "timezone_snapshot": pending["timezone_snapshot"],
@@ -133,6 +134,10 @@ class FakeCursor:
                 ):
                     stale.append({
                         "reminder_log_id": record["id"],
+                        "reminder_rule_id": record.get(
+                            "reminder_rule_id",
+                            3,
+                        ),
                         "scheduler_run_id": record["scheduler_run_id"],
                         "retry_count": record.get("retry_count", 0),
                         "timezone_snapshot": record["timezone_snapshot"],
@@ -169,7 +174,10 @@ class FakeCursor:
                     "item_record_id": row.get("item_record_id", 11),
                     "reminder_rule_id": row.get("reminder_rule_id", 3),
                     "renewal_cycle_id": row.get("renewal_cycle_id"),
-                    "scheduled_date": row.get("scheduled_date"),
+                    "scheduled_date": (
+                        row.get("scheduled_date")
+                        or date(2026, 12, 1)
+                    ),
                     "rule_code": row.get("rule_code"),
                     "status": row.get("status"),
                     "error_message": row.get("error_message"),
@@ -234,7 +242,14 @@ class FakeCursor:
                 row for row in self.attempt_records
                 if row.get("id") == params[1]
             )
-            attempt.update({"status": "failed", "error_message": params[0]})
+            attempt.update({
+                "status": (
+                    "skipped"
+                    if "set status = 'skipped'" in sql
+                    else "failed"
+                ),
+                "error_message": params[0],
+            })
         elif "insert into reminder_log_attempts" in sql:
             if len(params) == 3:
                 attempt = {
@@ -513,7 +528,8 @@ class FakeCursor:
             and row.get("channel", "slack") == channel
             and (
                 scheduled_date is None
-                or row.get("scheduled_date") == scheduled_date
+                or (row.get("scheduled_date") or date(2026, 12, 1))
+                == scheduled_date
             )
         ), None)
 
@@ -550,6 +566,7 @@ class UpcomingCursor:
     def __init__(self):
         self.result = None
         self.item_query = ""
+        self.queries = []
         self.today = (
             datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
             + timedelta(days=1)
@@ -557,18 +574,14 @@ class UpcomingCursor:
 
     def execute(self, query, params=()):
         sql = " ".join(query.lower().split())
+        self.queries.append(sql)
         if "select timezone, reminders_enabled" in sql:
             self.result = {
                 "timezone": "America/New_York",
                 "reminders_enabled": 1,
             }
-        elif "select rule_code, name, interval_unit, interval_value" in sql:
-            self.result = [{
-                "rule_code": "EXPIRY_DAY",
-                "name": "On Expiry Date",
-                "interval_unit": "days",
-                "interval_value": 0,
-            }]
+        elif "from reminder_rules" in sql:
+            self.result = canonical_reminder_rules()
         elif "from items as i" in sql:
             self.item_query = sql
             self.result = [{
@@ -593,6 +606,32 @@ class UpcomingCursor:
                 "stop_all_messages": 0,
                 "app_email_enabled": 0,
                 "reminders_enabled": 1,
+            }]
+        elif "from item_reminder_settings" in sql:
+            self.result = [{
+                "item_record_id": 11,
+                "reminder_time": None,
+                "email_enabled": 0,
+                "slack_enabled": 1,
+            }]
+        elif "from item_reminder_rules as selected" in sql:
+            self.result = [{
+                "item_record_id": 11,
+                "reminder_rule_id": 8,
+            }]
+        elif "from item_reminder_recipients as selected" in sql:
+            self.result = [{
+                "email_recipient_id": 8,
+                "company_id": 3,
+                "item_record_id": 11,
+                "email_recipient_status": "active",
+                "email_recipient_enabled": 0,
+                "email_recipient_employee_id": None,
+            }]
+        elif "from item_reminder_recipients" in sql:
+            self.result = [{
+                "item_record_id": 11,
+                "recipient_id": 8,
             }]
         elif "select channel, enabled from notification_templates" in sql:
             self.result = [
@@ -627,14 +666,57 @@ class UpcomingConnection:
 
 
 class QuerySequenceCursor:
-    def __init__(self, results):
+    def __init__(self, results, *, selected_rule_ids=range(1, 9)):
         self.results = iter(results)
+        self.selected_rule_ids = tuple(selected_rule_ids)
+        item_rows = next(
+            (
+                result
+                for result in results
+                if isinstance(result, list)
+                and result
+                and isinstance(result[0], dict)
+                and "item_record_id" in result[0]
+            ),
+            [],
+        )
+        item_ids = {item["item_record_id"] for item in item_rows}
+        self.item_ids = item_ids
         self.result = None
         self.queries = []
 
     def execute(self, query, params=()):
-        self.queries.append(" ".join(query.lower().split()))
-        self.result = next(self.results)
+        sql = " ".join(query.lower().split())
+        self.queries.append(sql)
+        if "from reminder_rules" in sql:
+            self.result = canonical_reminder_rules()
+        elif "from item_reminder_settings" in sql:
+            self.result = [
+                {
+                    "item_record_id": item_id,
+                    "reminder_time": None,
+                    "email_enabled": 1,
+                    "slack_enabled": 1,
+                }
+                for item_id in self.item_ids
+            ]
+        elif "from item_reminder_rules as selected" in sql:
+            self.result = [
+                {
+                    "item_record_id": item_id,
+                    "reminder_rule_id": rule_id,
+                }
+                for item_id in self.item_ids
+                for rule_id in self.selected_rule_ids
+            ]
+        elif "from item_reminder_recipients as selected" in sql:
+            self.result = []
+        elif "from item_reminder_recipients" in sql:
+            self.result = []
+        elif "from recipient_email_addresses as rea" in sql:
+            self.result = []
+        else:
+            self.result = next(self.results)
 
     def fetchone(self):
         return self.result
@@ -649,6 +731,29 @@ class EmailAssociationGuardCursor(QuerySequenceCursor):
         if "from recipient_email_addresses as rea" in sql:
             raise RuntimeError("Email association query must not run for Slack.")
         super().execute(query, params)
+
+
+def canonical_reminder_rules():
+    definitions = (
+        ("6_MONTHS", "6 Months Before", "months", 6),
+        ("5_MONTHS", "5 Months Before", "months", 5),
+        ("4_MONTHS", "4 Months Before", "months", 4),
+        ("3_MONTHS", "3 Months Before", "months", 3),
+        ("2_MONTHS", "2 Months Before", "months", 2),
+        ("1_MONTH", "1 Month Before", "months", 1),
+        ("DAILY", "Daily Reminder", "days", 1),
+        ("EXPIRY_DAY", "On Expiry Date", "days", 0),
+    )
+    return [
+        {
+            "id": index,
+            "rule_code": code,
+            "name": name,
+            "interval_unit": unit,
+            "interval_value": value,
+        }
+        for index, (code, name, unit, value) in enumerate(definitions, start=1)
+    ]
 
 
 def due_reminders(
@@ -725,7 +830,6 @@ def retry_reminder(
     recipient_status="active",
     slack_enabled=1,
     template_enabled=True,
-    rule_enabled=1,
     slack_channel="C123",
     slack_user_id=None,
 ):
@@ -755,7 +859,6 @@ def retry_reminder(
         "expiry_date": datetime(2027, 1, 1, 9, 0),
         "employee_name": None,
         "rule_name": "On Expiry Date",
-        "rule_enabled": rule_enabled,
         "recipient_status": recipient_status,
         "slack_enabled": slack_enabled,
         "slack_channel": slack_channel,
@@ -764,7 +867,16 @@ def retry_reminder(
 
 
 class SlackSchedulerDeliveryTests(unittest.TestCase):
-    def test_terminal_daily_skip_does_not_repeat_per_occurrence_database_check(self):
+    def setUp(self):
+        configuration_patch = patch.object(
+            scheduler_model,
+            "_get_item_configuration_delivery_error",
+            return_value=None,
+        )
+        configuration_patch.start()
+        self.addCleanup(configuration_patch.stop)
+
+    def test_terminal_daily_skip_is_separate_from_successful_history(self):
         items, _rules, _templates, _due = due_reminders(
             expiry_date=datetime(2026, 12, 4, 9, 0, 1),
         )
@@ -815,7 +927,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
                 due_items=due_items,
             )
 
-        record_status.assert_not_called()
+        record_status.assert_called()
         self.assertEqual(result["successfulNotifications"], 1)
         send.assert_called_once()
 
@@ -826,7 +938,11 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         scheduler_model._get_existing_slack_reminder_statuses(cursor, due)
         status_query = cursor.queries[-1]
         self.assertIn(
-            "current_item.renewal_cycle_id <=> rl.renewal_cycle_id",
+            "rl.scheduled_date",
+            status_query,
+        )
+        self.assertIn(
+            "rl.sent_at",
             status_query,
         )
 
@@ -1609,6 +1725,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             "renewal_cycle_id": "cycle-1",
             "channel": "slack",
             "status": "skipped",
+            "scheduled_date": date(2026, 11, 25),
             "error_message": reason,
         }
         cursor = FakeCursor(existing=existing)
@@ -2143,7 +2260,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
 
     def test_expiry_day_candidate_is_due_at_its_exact_expiry_instant(self):
         rule = {
-            "id": 3,
+            "id": 8,
             "rule_code": "EXPIRY_DAY",
             "name": "On Expiry Date",
             "interval_unit": "days",
@@ -2160,8 +2277,14 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             ).timestamp(),
         }
         templates = [{"channel": "slack", "enabled": 1, "body": "expiry"}]
-        before_due = QuerySequenceCursor([[rule], [item], templates])
-        due_now = QuerySequenceCursor([[rule], [item], templates])
+        before_due = QuerySequenceCursor(
+            [[item], templates],
+            selected_rule_ids=[8],
+        )
+        due_now = QuerySequenceCursor(
+            [[item], templates],
+            selected_rule_ids=[8],
+        )
 
         due_before_expiry = scheduler_model._get_due_reminders(
             before_due,
@@ -2309,7 +2432,6 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             "expiry_date": datetime(2026, 12, 3, 13, 0),
         }
         cursor = EmailAssociationGuardCursor([
-            [rule],
             [item],
             [{"channel": "slack", "enabled": 1, "body": "expiry"}],
         ])
@@ -2322,7 +2444,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         )
 
         self.assertEqual(items, [item])
-        self.assertEqual(len(cursor.queries), 3)
+        self.assertEqual(len(cursor.queries), 6)
 
     def test_slack_due_selection_excludes_occurrences_before_item_creation(self):
         zone = ZoneInfo("America/New_York")
@@ -2349,7 +2471,6 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             },
         ]
         cursor = QuerySequenceCursor([
-            rules,
             [item],
             [{"channel": "slack", "enabled": 1, "body": "expiry"}],
         ])
@@ -2365,6 +2486,145 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertNotIn("DAILY", codes)
         self.assertNotIn("EXPIRY_DAY", codes)
         self.assertEqual(codes, [])
+
+    def test_canonical_rules_load_without_activation_history(self):
+        cursor = QuerySequenceCursor([])
+
+        rules = scheduler_model._load_supported_reminder_rules(cursor)
+
+        self.assertEqual(
+            {rule["rule_code"] for rule in rules},
+            {
+                "6_MONTHS",
+                "5_MONTHS",
+                "4_MONTHS",
+                "3_MONTHS",
+                "2_MONTHS",
+                "1_MONTH",
+                "DAILY",
+                "EXPIRY_DAY",
+            },
+        )
+        self.assertEqual(len(rules), 8)
+        self.assertNotIn(
+            "reminder_rule_activation",
+            " ".join(cursor.queries),
+        )
+
+    def test_canonical_rule_catalog_rejects_a_missing_definition(self):
+        class MissingRuleCursor(QuerySequenceCursor):
+            def execute(self, query, params=()):
+                super().execute(query, params)
+                if "from reminder_rules" in " ".join(query.lower().split()):
+                    self.result = self.result[:-1]
+
+        with self.assertRaisesRegex(RuntimeError, "EXPIRY_DAY"):
+            scheduler_model._load_supported_reminder_rules(
+                MissingRuleCursor([])
+            )
+
+    def test_item_configuration_change_skips_reserved_slack_delivery(self):
+        reason = "Notification cancelled because the item rule was removed."
+        with patch.object(
+            scheduler_model,
+            "_get_item_configuration_delivery_error",
+            return_value={
+                "code": "item_configuration_changed",
+                "detail": reason,
+            },
+        ):
+            result, cursor, send = self.run_scheduler()
+
+        self.assertEqual(cursor.records_created[0]["status"], "skipped")
+        self.assertEqual(cursor.records_created[0]["error_message"], reason)
+        self.assertEqual(result["successfulNotifications"], 0)
+        self.assertEqual(result["skippedReminders"][0]["reason"], reason)
+        send.assert_not_called()
+
+    def test_item_configuration_change_skips_slack_retry(self):
+        existing = {
+            "id": 42,
+            "status": "retrying",
+            "renewal_cycle_id": "cycle-1",
+            "retry_count": 1,
+            "attempt_records": [{
+                "reminder_log_id": 42,
+                "attempt_number": 1,
+                "status": "failed",
+                "attempted_at": datetime(2026, 12, 1, 8, 54),
+                "error_message": "Slack API request timed out.",
+            }],
+        }
+        candidate = retry_reminder(
+            existing=existing,
+            attempted_at=datetime(2026, 12, 1, 8, 54),
+        )
+        reason = "Delivery cancelled because the rule is no longer selected."
+        with patch.object(
+            scheduler_model,
+            "_get_item_configuration_delivery_error",
+            return_value={
+                "code": "item_configuration_changed",
+                "detail": reason,
+            },
+        ):
+            result, cursor, send = self.run_scheduler(
+                existing=existing,
+                retry_candidates=[candidate],
+                run_type="automatic",
+                include_new_due=False,
+            )
+
+        self.assertEqual(existing["status"], "skipped")
+        self.assertEqual(cursor.attempt_records[-1]["status"], "skipped")
+        self.assertEqual(result["successfulNotifications"], 0)
+        send.assert_not_called()
+
+    def test_daily_occurrence_after_item_creation_is_delivered_without_global_history(self):
+        zone = ZoneInfo("America/New_York")
+        created_at = datetime(2026, 12, 23, 10, 23, tzinfo=zone)
+        now = datetime(2026, 12, 24, 10, 0, tzinfo=zone)
+        items, _, _, _ = due_reminders(
+            expiry_date=datetime(2027, 1, 10, 9, 0),
+            created_at=created_at,
+        )
+        daily_rule = {
+            "id": 7,
+            "rule_code": "DAILY",
+            "name": "Daily Reminder",
+            "interval_unit": "days",
+            "interval_value": 1,
+        }
+        items[0]["reminder_rule_ids"] = {daily_rule["id"]}
+        expanded = scheduler_model._expand_due_reminders(
+            items,
+            [daily_rule],
+            now,
+            "America/New_York",
+            time(9, 0),
+        )
+        due = scheduler_model._filter_due_before_item_schedule_established(
+            expanded,
+            "America/New_York",
+        )
+
+        self.assertEqual(
+            [item["_scheduled_at"].date() for item, _ in due],
+            [date(2026, 12, 24)],
+        )
+        result, cursor, send = self.run_scheduler(
+            run_type="automatic",
+            now=now,
+            expiry_date=datetime(2027, 1, 10, 9, 0),
+            created_at=created_at,
+            due_items=due,
+        )
+        self.assertEqual(result["successfulNotifications"], 1)
+        self.assertEqual(
+            cursor.records_created[0]["scheduled_date"],
+            date(2026, 12, 24),
+        )
+        send.assert_called_once()
 
     def test_failure_records_provider_reason_and_is_not_reported_as_sent(self):
         result, cursor, send = self.run_scheduler(
@@ -2543,7 +2803,7 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             ),
         )
 
-        self.assertEqual(recovered, 0)
+        self.assertEqual(recovered, {"count": 1, "failed": 0})
         self.assertEqual(cursor.existing["status"], "skipped")
         self.assertEqual(
             cursor.existing["error_message"],
@@ -2955,19 +3215,25 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         self.assertEqual(result["records"][0]["channels"], ["slack"])
         self.assertEqual(result["records"][0]["timezone"], "America/New_York")
         self.assertIn("sr.company_id = i.company_id", fake_cursor.item_query)
-        self.assertIn("sr.item_record_id = i.id", fake_cursor.item_query)
+        self.assertIn("sr.selected_item_record_id = i.id", fake_cursor.item_query)
         self.assertNotIn("c.slack_channel", fake_cursor.item_query)
+        self.assertNotIn(
+            "reminder_rule_activation",
+            " ".join(fake_cursor.queries),
+        )
 
     def test_due_and_retry_queries_match_the_company_item_recipient(self):
-        due_cursor = QuerySequenceCursor([[], [], []])
+        due_cursor = QuerySequenceCursor([[], []])
         scheduler_model._get_due_reminders(
             due_cursor,
             date(2026, 12, 1),
             "America/New_York",
         )
-        due_query = due_cursor.queries[1]
+        due_query = next(
+            query for query in due_cursor.queries if "from items as i" in query
+        )
         self.assertIn("sr.company_id = i.company_id", due_query)
-        self.assertIn("sr.item_record_id = i.id", due_query)
+        self.assertIn("sr.selected_item_record_id = i.id", due_query)
         self.assertIn("sr.slack_channel", due_query)
         self.assertIn(
             "expiry_schedule_changed_timestamp",
@@ -2983,11 +3249,12 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         )
         self.assertIn("r.id = rl.recipient_id", retry_query)
         self.assertIn("r.company_id = i.company_id", retry_query)
-        self.assertIn("r.item_record_id = i.id", retry_query)
+        self.assertIn("r.id = rl.recipient_id", retry_query)
+        self.assertIn("r.company_id = i.company_id", retry_query)
         self.assertIn("successful_attempt.status in ('sent', 'delivered')", retry_query)
 
     def test_due_item_discovery_uses_bounded_offset_pages(self):
-        cursor = QuerySequenceCursor([[], [], []])
+        cursor = QuerySequenceCursor([[], []])
         scheduler_model._get_due_reminders(
             cursor,
             datetime(2026, 12, 1, 9, 0),
@@ -2997,8 +3264,11 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             item_batch_size=100,
         )
 
-        self.assertIn("limit %s offset %s", cursor.queries[1])
-        self.assertIn("order by page.expiry_date desc, page.id", cursor.queries[1])
+        item_query = next(
+            query for query in cursor.queries if "from items as i" in query
+        )
+        self.assertIn("limit %s offset %s", item_query)
+        self.assertIn("order by page.expiry_date desc, page.id", item_query)
 
     def test_safe_processing_records_matched_recipient_without_sending(self):
         items, rules, templates, due = due_reminders(
@@ -3591,6 +3861,34 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
             with self.subTest(remaining=remaining):
                 self.assertEqual(rendered, expected)
 
+    def test_expiry_status_key_uses_scheduled_date_and_preserves_same_day_time(self):
+        rule = {
+            "id": 9,
+            "rule_code": "EXPIRY_DAY",
+            "interval_unit": "days",
+            "interval_value": 0,
+        }
+        original = {
+            "item_record_id": 11,
+            "renewal_cycle_id": "cycle-1",
+            "expiry_date": datetime(2026, 12, 23, 9, 0),
+        }
+        corrected = dict(
+            original,
+            expiry_date=datetime(2026, 12, 26, 15, 0),
+        )
+        same_day = dict(
+            original,
+            expiry_date=datetime(2026, 12, 23, 15, 0),
+        )
+
+        original_key = scheduler_model._reminder_status_key(original, rule)
+        corrected_key = scheduler_model._reminder_status_key(corrected, rule)
+        same_day_key = scheduler_model._reminder_status_key(same_day, rule)
+
+        self.assertNotEqual(original_key, corrected_key)
+        self.assertEqual(original_key, same_day_key)
+
     def test_historical_one_day_rule_keeps_legacy_key(self):
         rule = {
             "id": 2,
@@ -3601,9 +3899,10 @@ class SlackSchedulerDeliveryTests(unittest.TestCase):
         item = {
             "item_record_id": 11,
             "renewal_cycle_id": "cycle-1",
+            "expiry_date": datetime(2026, 12, 2, 9, 0),
         }
         key = scheduler_model._reminder_status_key(item, rule)
-        self.assertEqual(key, (11, 2, "cycle-1"))
+        self.assertEqual(key, (11, 2, "cycle-1", date(2026, 12, 1)))
 
     def test_a_different_renewal_cycle_can_be_sent_independently(self):
         existing = {

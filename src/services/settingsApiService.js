@@ -46,6 +46,9 @@ function mapNotifications(settings) {
 
 function mapReminders(settings) {
   const supportedRuleCodes = new Set([
+    "6_MONTHS",
+    "5_MONTHS",
+    "4_MONTHS",
     "3_MONTHS",
     "2_MONTHS",
     "1_MONTH",
@@ -60,8 +63,7 @@ function mapReminders(settings) {
       ruleCode: rule.rule_code,
       name: rule.name,
       intervalUnit: rule.interval_unit,
-      intervalValue: rule.interval_value,
-      enabled: rule.enabled
+      intervalValue: rule.interval_value
     }))
   };
 }
@@ -72,8 +74,7 @@ function mapReminderRule(rule) {
     ruleCode: rule.rule_code,
     name: rule.name,
     intervalUnit: rule.interval_unit,
-    intervalValue: rule.interval_value,
-    enabled: rule.enabled
+    intervalValue: rule.interval_value
   };
 }
 
@@ -165,11 +166,7 @@ export async function saveReminderSettings(settings) {
     jsonOptions("PUT", {
       reminders_enabled: settings.enabled,
       include_expired: settings.includeExpired,
-      default_reminder_days: settings.daysBefore,
-      rules: settings.rules.map(rule => ({
-        rule_code: rule.ruleCode,
-        enabled: rule.enabled
-      }))
+      default_reminder_days: settings.daysBefore
     })
   );
   return mapReminders(result.settings);
@@ -178,6 +175,9 @@ export async function saveReminderSettings(settings) {
 export async function getReminderRules() {
   const result = await request("/reminders");
   const supportedRuleCodes = new Set([
+    "6_MONTHS",
+    "5_MONTHS",
+    "4_MONTHS",
     "3_MONTHS",
     "2_MONTHS",
     "1_MONTH",
@@ -187,39 +187,6 @@ export async function getReminderRules() {
   return result.settings.rules
     .filter(rule => supportedRuleCodes.has(rule.rule_code))
     .map(mapReminderRule);
-}
-
-export async function createReminderRule(rule) {
-  const result = await request(
-    "/reminder-rules",
-    jsonOptions("POST", {
-      name: rule.name,
-      interval_unit: rule.intervalUnit,
-      interval_value: rule.intervalValue,
-      enabled: rule.enabled
-    })
-  );
-  return mapReminderRule(result.rule);
-}
-
-export async function updateReminderRule(ruleCode, rule) {
-  const result = await request(
-    `/reminder-rules/${encodeURIComponent(ruleCode)}`,
-    jsonOptions("PUT", {
-      name: rule.name,
-      interval_unit: rule.intervalUnit,
-      interval_value: rule.intervalValue,
-      enabled: rule.enabled
-    })
-  );
-  return mapReminderRule(result.rule);
-}
-
-export async function deleteReminderRule(ruleCode) {
-  await request(
-    `/reminder-rules/${encodeURIComponent(ruleCode)}`,
-    { method: "DELETE" }
-  );
 }
 
 export async function saveAdminPreferences(settings) {

@@ -31,8 +31,6 @@ import Scheduler from "./pages/scheduler/Scheduler";
 import SchedulerDashboard from "./pages/scheduler/SchedulerDashboard";
 import SchedulerSettings from "./pages/scheduler/SchedulerSettings";
 import ReminderRules from "./pages/scheduler/reminder-rules/ReminderRules";
-import AddReminderRule from "./pages/scheduler/reminder-rules/AddReminderRule";
-import EditReminderRule from "./pages/scheduler/reminder-rules/EditReminderRule";
 import ReminderRuleDetails from "./pages/scheduler/reminder-rules/ReminderRuleDetails";
 import FailedJobs from "./pages/scheduler/failed-jobs/FailedJobs";
 import FailedJobDetails from "./pages/scheduler/failed-jobs/FailedJobDetails";
@@ -128,8 +126,6 @@ function App() {
             <Route index element={<SchedulerDashboard />} />
             <Route path="settings" element={<SchedulerSettings />} />
             <Route path="reminder-rules" element={<ReminderRules />} />
-            <Route path="reminder-rules/add" element={<AddReminderRule />} />
-            <Route path="reminder-rules/edit/:id" element={<EditReminderRule />} />
             <Route path="reminder-rules/view/:id" element={<ReminderRuleDetails />} />
             <Route path="failed-jobs" element={<FailedJobs />} />
             <Route path="failed-jobs/:id" element={<FailedJobDetails />} />

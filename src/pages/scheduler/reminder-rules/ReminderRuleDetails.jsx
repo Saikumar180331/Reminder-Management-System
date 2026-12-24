@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Pencil } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import {
   formatRuleInterval,
@@ -42,9 +42,6 @@ function ReminderRuleDetails() {
           <Link className="scheduler-button scheduler-button-secondary" to="/scheduler/reminder-rules">
             <ArrowLeft size={17} /> Back
           </Link>
-          <Link className="scheduler-button scheduler-button-primary" to={`/scheduler/reminder-rules/edit/${rule.id}`}>
-            <Pencil size={16} /> Edit Rule
-          </Link>
         </div>
       </div>
       <div className="scheduler-panel scheduler-detail-grid">
@@ -53,7 +50,6 @@ function ReminderRuleDetails() {
         <div><span>Interval</span><strong>{formatRuleInterval(rule)}</strong></div>
         <div><span>Interval Type</span><strong>{rule.intervalUnit === "months" ? "Calendar months" : "Days"}</strong></div>
         <div><span>Interval Value</span><strong>{rule.intervalValue}</strong></div>
-        <div><span>Status</span><strong>{rule.enabled ? "Enabled" : "Disabled"}</strong></div>
       </div>
     </section>
   );

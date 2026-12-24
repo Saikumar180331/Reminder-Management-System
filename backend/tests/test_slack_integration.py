@@ -637,14 +637,17 @@ class SchedulerDeliveryGateTests(unittest.TestCase):
                         "reminders_enabled": 1,
                         "email_enabled": 0,
                     }
-                elif "select id, rule_code, name, interval_unit, interval_value" in sql:
-                    self.result = [{
-                        "id": 3,
-                        "rule_code": "EXPIRY_DAY",
-                        "name": "On Expiry Date",
-                        "interval_unit": "days",
-                        "interval_value": 0,
-                    }]
+                elif "from reminder_rules" in sql:
+                    self.result = [
+                        {"id": 1, "rule_code": "6_MONTHS", "name": "6 Months Before", "interval_unit": "months", "interval_value": 6},
+                        {"id": 2, "rule_code": "5_MONTHS", "name": "5 Months Before", "interval_unit": "months", "interval_value": 5},
+                        {"id": 3, "rule_code": "4_MONTHS", "name": "4 Months Before", "interval_unit": "months", "interval_value": 4},
+                        {"id": 4, "rule_code": "3_MONTHS", "name": "3 Months Before", "interval_unit": "months", "interval_value": 3},
+                        {"id": 5, "rule_code": "2_MONTHS", "name": "2 Months Before", "interval_unit": "months", "interval_value": 2},
+                        {"id": 6, "rule_code": "1_MONTH", "name": "1 Month Before", "interval_unit": "months", "interval_value": 1},
+                        {"id": 7, "rule_code": "DAILY", "name": "Daily Reminder", "interval_unit": "days", "interval_value": 1},
+                        {"id": 8, "rule_code": "EXPIRY_DAY", "name": "On Expiry Date", "interval_unit": "days", "interval_value": 0},
+                    ]
                 elif "from items as i" in sql and "left join recipients" in sql:
                     self.result = [{
                         "item_record_id": 11,

@@ -5,11 +5,8 @@ import {
   normalizeDateTimeInput
 } from "../utils/dateUtils";
 import {
-  createReminderRule as createSettingsReminderRule,
-  deleteReminderRule as deleteSettingsReminderRule,
   getReminderRules,
-  saveSchedulerSettings as saveSettingsScheduler,
-  updateReminderRule as updateSettingsReminderRule
+  saveSchedulerSettings as saveSettingsScheduler
 } from "./settingsApiService";
 
 export const SCHEDULER_UPDATED_EVENT = "rms-scheduler-updated";
@@ -141,31 +138,6 @@ export async function setNotificationsPaused(paused) {
 export async function getReminderRule(ruleCode) {
   const rules = await getReminderRules();
   return rules.find(rule => rule.id === String(ruleCode)) || null;
-}
-
-export async function addReminderRule(values) {
-  const result = await createSettingsReminderRule(values);
-  emitUpdated();
-  return result;
-}
-
-export async function updateReminderRule(id, values) {
-  const result = await updateSettingsReminderRule(id, values);
-  emitUpdated();
-  return result;
-}
-
-export async function setReminderRuleEnabled(id, enabled) {
-  const rule = await getReminderRule(id);
-  if (!rule) {
-    throw new Error("Reminder rule not found.");
-  }
-  return updateReminderRule(id, { ...rule, enabled: Boolean(enabled) });
-}
-
-export async function deleteReminderRule(id) {
-  await deleteSettingsReminderRule(id);
-  emitUpdated();
 }
 
 export function getDateKeyInTimeZone(value = new Date(), timeZone = DEFAULT_TIME_ZONE) {
