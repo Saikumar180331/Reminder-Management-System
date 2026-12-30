@@ -3,7 +3,7 @@
   min-height: 100svh;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: center;
   position: relative;
   isolation: isolate;
   padding: clamp(18px, 4vw, 56px);
@@ -180,12 +180,6 @@
   .auth-card {
     max-width: 420px;
     padding: 24px 22px;
-  }
-}
-
-@media (max-height: 680px) {
-  .auth-container {
-    align-items: flex-start;
   }
 }
 
